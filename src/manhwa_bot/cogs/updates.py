@@ -11,18 +11,22 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from ..crawler.chapter import Chapter
 from ..crawler.notifications import NotificationConsumer
+from ..db.bookmarks import BookmarkStore
 from ..db.consumer_state import ConsumerStateStore
 from ..db.dm_settings import DmSettingsStore
 from ..db.guild_settings import GuildSettingsStore
 from ..db.notification_actions import NotificationActionContextStore
+from ..db.release_inbox import ReleaseInboxStore
 from ..db.subscriptions import SubscriptionStore
 from ..db.tracked import TrackedStore
 from ..notification_cover_relay import CoverAttachmentAsset, NotificationCoverRelay
@@ -32,11 +36,35 @@ from ..ui.components.notifications import (
     build_status_change_view,
 )
 from ..ui.components.nsfw import should_spoiler
+from ..ui.components.release_inbox import ReleaseInboxView
 
 if TYPE_CHECKING:
     from ..bot import ManhwaBot
 
 _log = logging.getLogger(__name__)
+
+
+def _same_chapter_release(first: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    first_payload = first.get("payload") or {}
+    candidate_payload = candidate.get("payload") or {}
+    if (
+        first_payload.get("event") != "new_chapter"
+        or candidate_payload.get("event") != "new_chapter"
+    ):
+        return False
+    if not first_payload.get("website_key") or not first_payload.get("url_name"):
+        return False
+    release_keys = ("website_key", "url_name", "source", "premium_freed")
+    if any(first_payload.get(key) != candidate_payload.get(key) for key in release_keys):
+        return False
+    # The crawler timestamps chapters from one publish one microsecond apart.
+    # A small tolerance covers gaps left by outbox deduplication.
+    try:
+        start = datetime.fromisoformat(first["created_at"])
+        end = datetime.fromisoformat(candidate["created_at"])
+        return timedelta(0) <= end - start <= timedelta(milliseconds=1)
+    except KeyError, TypeError, ValueError:
+        return False
 
 
 def _channel_is_nsfw(channel: Any) -> bool:
@@ -70,6 +98,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
         self._dm_settings = DmSettingsStore(bot.db)  # type: ignore[attr-defined]
         self._consumer_state = ConsumerStateStore(bot.db)  # type: ignore[attr-defined]
         self._notification_actions = NotificationActionContextStore(bot.db)  # type: ignore[attr-defined]
+        self._release_inbox = ReleaseInboxStore(bot.db)  # type: ignore[attr-defined]
         cfg = self.bot.config.notifications
         self._channel_sem = asyncio.Semaphore(max(1, int(cfg.fanout_concurrency)))
         self._dm_sem = asyncio.Semaphore(max(1, int(cfg.dm_fanout_concurrency)))
@@ -104,6 +133,8 @@ class UpdatesCog(commands.Cog, name="Updates"):
             store=self._consumer_state,
             consumer_key=self.bot.config.crawler.consumer_key,
             dispatch=self.dispatch,
+            dispatch_batch=self.dispatch_batch,
+            can_batch=_same_chapter_release,
         )
         await self._consumer.start()
         _log.info("UpdatesCog loaded; notification consumer started")
@@ -114,10 +145,34 @@ class UpdatesCog(commands.Cog, name="Updates"):
             self._consumer = None
         await self._cover_relay.close()
 
+    @app_commands.command(name="inbox", description="See new chapters from your subscriptions.")
+    async def inbox(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        settings = await self._dm_settings.get(interaction.user.id)
+        opted_out = bool(
+            self.bot.config.notifications.respect_paid_chapter_setting
+            and settings is not None
+            and not settings.paid_chapter_notifs
+        )
+        view = ReleaseInboxView(
+            interaction,
+            self._release_inbox,
+            bookmarks=BookmarkStore(self.bot.db),
+            client=self.bot,
+            opted_out=opted_out,
+            spoiler_mode=settings.nsfw_spoiler_mode if settings is not None else "always",
+            channel_is_nsfw=_channel_is_nsfw(getattr(interaction, "channel", None)),
+        )
+        await view.refresh()
+
     async def dispatch(self, record: dict[str, Any]) -> None:
-        """Fan a single notification record out to guilds + DM subscribers."""
+        await self.dispatch_batch([record])
+
+    async def dispatch_batch(self, records: list[dict[str, Any]]) -> None:
+        """Fan one series release out according to each recipient's preferences."""
         started = monotonic()
-        payload = record.get("payload") or {}
+        record = records[0]
+        payload = dict(record.get("payload") or {})
         website_key = str(payload.get("website_key") or "").strip()
         url_name = str(payload.get("url_name") or "").strip()
         if not website_key or not url_name:
@@ -139,31 +194,6 @@ class UpdatesCog(commands.Cog, name="Updates"):
                 started,
             )
             return
-        raw_chapter = payload.get("chapter") or {}
-        chapter = (
-            raw_chapter if isinstance(raw_chapter, Chapter) else Chapter.from_dict(raw_chapter)
-        )
-        # Replace the dict with a Chapter so downstream views can rely on .name/.url/etc.
-        payload["chapter"] = chapter
-        is_premium = chapter.is_premium
-
-        # A premium->free transition re-notifies an already-known chapter; it is
-        # not a newer release, so it must not advance the stored latest chapter.
-        if not bool(payload.get("premium_freed")):
-            chapter_at = (
-                payload.get("released_at") or payload.get("created_at") or record.get("created_at")
-            )
-            try:
-                await self._tracked.update_latest_chapter(
-                    website_key,
-                    url_name,
-                    text=chapter.name or None,
-                    url=chapter.url or None,
-                    at=str(chapter_at) if chapter_at else None,
-                )
-            except Exception:
-                _log.exception("failed to persist latest chapter for %s:%s", website_key, url_name)
-
         guild_rows = await self._tracked.list_guilds_tracking(website_key, url_name)
         user_ids = await self._subs.list_subscribers_for_series(website_key, url_name)
         series_row = (
@@ -179,15 +209,63 @@ class UpdatesCog(commands.Cog, name="Updates"):
             if payload.get("is_nsfw") is None and series_row.is_nsfw is not None:
                 payload["is_nsfw"] = series_row.is_nsfw
 
-        action_context = await self._notification_actions.get_or_create(
-            website_key=website_key,
-            url_name=url_name,
-            series_url=str(payload.get("series_url") or ""),
-            chapter_index=int(chapter.index if chapter.index is not None else -1),
-            chapter_name=chapter.name or None,
-            chapter_url=chapter.url or None,
-        )
-        payload["action_token"] = action_context.token
+        chapter_payloads = []
+        for chapter_record in records:
+            chapter_payload = chapter_record.get("payload") or {}
+            raw_chapter = chapter_payload.get("chapter") or {}
+            chapter = (
+                raw_chapter if isinstance(raw_chapter, Chapter) else Chapter.from_dict(raw_chapter)
+            )
+            event_id = chapter_record.get("id")
+            created_at = chapter_record.get("created_at")
+            if (
+                chapter_payload.get("event") == "new_chapter"
+                and isinstance(event_id, int)
+                and event_id > 0
+                and isinstance(created_at, str)
+            ):
+                await self._release_inbox.record(
+                    event_id=event_id,
+                    created_at=created_at,
+                    website_key=website_key,
+                    url_name=url_name,
+                    series_title=str(payload.get("series_title") or url_name),
+                    series_url=str(payload.get("series_url") or ""),
+                    chapter=chapter,
+                    premium_freed=bool(chapter_payload.get("premium_freed")),
+                    cover_url=str(payload.get("cover_url") or "").strip() or None,
+                    is_nsfw=payload.get("is_nsfw"),
+                )
+            # Freed chapters re-notify a known release without changing the latest chapter.
+            if not chapter_payload.get("premium_freed"):
+                chapter_at = (
+                    chapter_payload.get("released_at")
+                    or chapter_payload.get("created_at")
+                    or chapter_record.get("created_at")
+                )
+                try:
+                    await self._tracked.update_latest_chapter(
+                        website_key,
+                        url_name,
+                        text=chapter.name or None,
+                        url=chapter.url or None,
+                        at=str(chapter_at) if chapter_at else None,
+                    )
+                except Exception:
+                    _log.exception(
+                        "failed to persist latest chapter for %s:%s", website_key, url_name
+                    )
+            action_context = await self._notification_actions.get_or_create(
+                website_key=website_key,
+                url_name=url_name,
+                series_url=str(payload.get("series_url") or ""),
+                chapter_index=int(chapter.index if chapter.index is not None else -1),
+                chapter_name=chapter.name or None,
+                chapter_url=chapter.url or None,
+            )
+            chapter_payloads.append(
+                {**payload, "chapter": chapter, "action_token": action_context.token}
+            )
 
         recipients = len(guild_rows) + len(user_ids)
         cover_asset = (
@@ -200,12 +278,10 @@ class UpdatesCog(commands.Cog, name="Updates"):
         )
 
         guild_tasks = [
-            self._dispatch_to_guild(row, payload, is_premium, website_key, cover_asset)
+            self._dispatch_to_guild(row, chapter_payloads, website_key, cover_asset)
             for row in guild_rows
         ]
-        dm_tasks = [
-            self._dispatch_to_user(uid, payload, is_premium, cover_asset) for uid in user_ids
-        ]
+        dm_tasks = [self._dispatch_to_user(uid, chapter_payloads, cover_asset) for uid in user_ids]
 
         results = await asyncio.gather(*guild_tasks, *dm_tasks, return_exceptions=True)
         self._log_dispatch_completion(
@@ -245,6 +321,77 @@ class UpdatesCog(commands.Cog, name="Updates"):
                 return False
         finally:
             file.close()
+
+    async def _send_chapter_updates(
+        self,
+        send: Callable[..., Any],
+        payloads: list[dict[str, Any]],
+        *,
+        allowed_buttons: frozenset[str],
+        group: bool,
+        spoiler: bool,
+        cover_asset: CoverAttachmentAsset | None,
+        ping: str = "",
+    ) -> bool:
+        if group:
+            # Discord requires unique action custom IDs within a message.
+            payloads = list({payload["action_token"]: payload for payload in payloads}.values())
+        attachment_sent = False
+        send_error: discord.HTTPException | None = None
+        offset = 0
+        while offset < len(payloads):
+            # Five chapters fit in Discord's 40-component limit, including
+            # all four action buttons for each chapter.
+            size = min(5, len(payloads) - offset) if group else 1
+            message_ping = ping if not group or offset == 0 else ""
+            message_buttons = (
+                allowed_buttons - {"open_chapter"} if group and offset else allowed_buttons
+            )
+            while True:
+
+                def view_factory(
+                    cover_media_url: str | None,
+                    chapters: list[dict[str, Any]] = payloads[offset : offset + size],
+                    ping: str = message_ping,
+                    buttons: frozenset[str] = message_buttons,
+                ) -> discord.ui.LayoutView:
+                    return build_chapter_update_view(
+                        chapters[0],
+                        additional_chapters=chapters[1:],
+                        allowed_buttons=buttons,
+                        ping=ping,
+                        spoiler=spoiler,
+                        cover_media_url=cover_media_url,
+                    )
+
+                if size == 1 or view_factory(None).content_length() <= 4000:
+                    break
+                size -= 1
+
+            send_kwargs: dict[str, Any] = {}
+            if message_ping:
+                send_kwargs["allowed_mentions"] = discord.AllowedMentions(
+                    everyone=False, users=False, roles=True
+                )
+            elif group:
+                send_kwargs["allowed_mentions"] = discord.AllowedMentions.none()
+                if offset > 0:
+                    send_kwargs["silent"] = True
+            try:
+                sent = await self._send_with_cover(
+                    send,
+                    view_factory=view_factory,
+                    send_kwargs=send_kwargs,
+                    cover_asset=cover_asset,
+                )
+                attachment_sent = attachment_sent or sent
+            except discord.HTTPException as exc:
+                # A bad message must not suppress the remaining chapters.
+                send_error = exc
+            offset += size
+        if send_error is not None:
+            raise send_error
+        return attachment_sent
 
     @staticmethod
     def _log_dispatch_completion(
@@ -427,8 +574,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
     async def _dispatch_to_guild(
         self,
         row: Any,
-        payload: dict,
-        is_premium: bool,
+        payloads: list[dict[str, Any]],
         website_key: str,
         cover_asset: CoverAttachmentAsset | None,
     ) -> bool:
@@ -441,8 +587,16 @@ class UpdatesCog(commands.Cog, name="Updates"):
                     _log.warning("guild %s has no notification channel; skipping", row.guild_id)
                     return False
 
-                if not self._passes_paid_chapter_gate(payload, is_premium, settings):
+                eligible = [
+                    payload
+                    for payload in payloads
+                    if self._passes_paid_chapter_gate(
+                        payload, payload["chapter"].is_premium, settings
+                    )
+                ]
+                if not eligible:
                     return False
+                payload = eligible[0]
 
                 channel = await _resolve_messageable_channel(self.bot, channel_id)
                 if channel is None:
@@ -461,24 +615,13 @@ class UpdatesCog(commands.Cog, name="Updates"):
                     mode=settings.nsfw_spoiler_mode if settings is not None else "always",
                     channel_is_nsfw=_channel_is_nsfw(channel),
                 )
-                send_kwargs: dict[str, Any] = {}
-                if content:
-                    send_kwargs["allowed_mentions"] = discord.AllowedMentions(
-                        everyone=False,
-                        users=False,
-                        roles=True,
-                    )
-                return await self._send_with_cover(
+                return await self._send_chapter_updates(
                     channel.send,
-                    view_factory=lambda cover_media_url: build_chapter_update_view(
-                        payload,
-                        bot=self.bot,
-                        allowed_buttons=allowed,
-                        ping=content,
-                        spoiler=spoiler,
-                        cover_media_url=cover_media_url,
-                    ),
-                    send_kwargs=send_kwargs,
+                    eligible,
+                    allowed_buttons=allowed,
+                    group=settings is not None and settings.group_chapter_notifications,
+                    ping=content,
+                    spoiler=spoiler,
                     cover_asset=cover_asset,
                 )
             except (discord.Forbidden, discord.NotFound) as exc:
@@ -590,8 +733,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
     async def _dispatch_to_user(
         self,
         user_id: int,
-        payload: dict,
-        is_premium: bool,
+        payloads: list[dict[str, Any]],
         cover_asset: CoverAttachmentAsset | None,
     ) -> bool:
         async with self._dm_sem:
@@ -601,8 +743,16 @@ class UpdatesCog(commands.Cog, name="Updates"):
                     return False
                 if not await self._user_has_premium(user_id):
                     return False
-                if not self._passes_paid_chapter_gate(payload, is_premium, dm_settings):
+                eligible = [
+                    payload
+                    for payload in payloads
+                    if self._passes_paid_chapter_gate(
+                        payload, payload["chapter"].is_premium, dm_settings
+                    )
+                ]
+                if not eligible:
                     return False
+                payload = eligible[0]
                 user = await self.bot.fetch_user(user_id)
                 allowed = (
                     dm_settings.update_buttons if dm_settings is not None else ALL_UPDATE_BUTTONS
@@ -611,16 +761,12 @@ class UpdatesCog(commands.Cog, name="Updates"):
                     payload.get("is_nsfw"),
                     mode=dm_settings.nsfw_spoiler_mode if dm_settings is not None else "always",
                 )
-                return await self._send_with_cover(
+                return await self._send_chapter_updates(
                     user.send,
-                    view_factory=lambda cover_media_url: build_chapter_update_view(
-                        payload,
-                        bot=self.bot,
-                        allowed_buttons=allowed,
-                        spoiler=spoiler,
-                        cover_media_url=cover_media_url,
-                    ),
-                    send_kwargs={},
+                    eligible,
+                    allowed_buttons=allowed,
+                    group=dm_settings is not None and dm_settings.group_chapter_notifications,
+                    spoiler=spoiler,
                     cover_asset=cover_asset,
                 )
             except (discord.Forbidden, discord.NotFound) as exc:

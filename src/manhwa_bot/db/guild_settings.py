@@ -48,6 +48,7 @@ class GuildSettings:
     update_buttons: frozenset[str]
     updated_at: str
     nsfw_spoiler_mode: str = "always"
+    group_chapter_notifications: bool = False
 
 
 def _row_to_settings(row: Any) -> GuildSettings:
@@ -62,6 +63,7 @@ def _row_to_settings(row: Any) -> GuildSettings:
         update_buttons=_parse_update_buttons(row["update_buttons"]),
         updated_at=row["updated_at"],
         nsfw_spoiler_mode=_clean_nsfw_mode(_optional_row(row, "nsfw_spoiler_mode")),
+        group_chapter_notifications=bool(_optional_row(row, "group_chapter_notifications")),
     )
 
 
@@ -88,8 +90,9 @@ class GuildSettingsStore:
             INSERT INTO guild_settings
               (guild_id, notifications_channel_id, system_alerts_channel_id,
                default_ping_role_id, bot_manager_role_id,
-               paid_chapter_notifs, auto_create_role, update_buttons, nsfw_spoiler_mode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               paid_chapter_notifs, auto_create_role, update_buttons, nsfw_spoiler_mode,
+               group_chapter_notifications)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
               notifications_channel_id = excluded.notifications_channel_id,
               system_alerts_channel_id = excluded.system_alerts_channel_id,
@@ -99,6 +102,7 @@ class GuildSettingsStore:
               auto_create_role         = excluded.auto_create_role,
               update_buttons           = excluded.update_buttons,
               nsfw_spoiler_mode        = excluded.nsfw_spoiler_mode,
+              group_chapter_notifications = excluded.group_chapter_notifications,
               updated_at               = CURRENT_TIMESTAMP
             """,
             (
@@ -111,7 +115,20 @@ class GuildSettingsStore:
                 int(settings.auto_create_role),
                 _serialize_update_buttons(settings.update_buttons),
                 _clean_nsfw_mode(settings.nsfw_spoiler_mode),
+                int(settings.group_chapter_notifications),
             ),
+        )
+
+    async def set_group_chapter_notifications(self, guild_id: int, enabled: bool) -> None:
+        await self._pool.execute(
+            """
+            INSERT INTO guild_settings (guild_id, group_chapter_notifications)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+              group_chapter_notifications = excluded.group_chapter_notifications,
+              updated_at = CURRENT_TIMESTAMP
+            """,
+            (guild_id, int(enabled)),
         )
 
     async def set_nsfw_spoiler_mode(self, guild_id: int, mode: str) -> None:

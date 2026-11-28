@@ -161,3 +161,50 @@ def test_dm_settings_renders_update_buttons_multi_select() -> None:
             tmp.cleanup()
 
     asyncio.run(_run())
+
+
+def test_group_chapter_settings_start_disabled_and_save_independently() -> None:
+    from manhwa_bot.db.dm_settings import DmSettingsStore
+    from manhwa_bot.ui.components.settings import DmSettingsLayoutView
+
+    async def _run() -> None:
+        pool = await DbPool.open(":memory:")
+        try:
+            await apply_pending(pool)
+            guilds = GuildSettingsStore(pool)
+            dms = DmSettingsStore(pool)
+            await guilds.set_notifications_channel(1, 100)
+            await dms.set_paid_chapter_notifs(1, False)
+            settings = await guilds.get(1)
+            assert settings is not None and settings.group_chapter_notifications is False
+            bot = SimpleNamespace(db=pool)
+            server_view = SettingsLayoutView(bot, 1, settings, [])
+            dm_view = DmSettingsLayoutView(bot, 1)
+            await dm_view.initialize()
+
+            server_view._main_select._values = ["group_chapter_notifications"]
+            await server_view._main_select.callback(_interaction())
+            server_toggle = server_view._current_dynamic_item()
+            assert isinstance(server_toggle, discord.ui.Select)
+            assert [option.value for option in server_toggle.options if option.default] == ["0"]
+            server_toggle._values = ["1"]
+            await server_toggle.callback(_interaction())
+            assert (await guilds.get(1)).group_chapter_notifications is True
+            assert (await dms.get(1)).group_chapter_notifications is False
+
+            for expected in (True, False):
+                dm_toggle = next(
+                    item
+                    for item in dm_view.walk_children()
+                    if isinstance(item, discord.ui.Button)
+                    and (item.label or "").startswith("Group Chapters")
+                )
+                await dm_toggle.callback(_interaction())
+                record = await dms.get(1)
+                assert record is not None and record.group_chapter_notifications is expected
+                assert record.paid_chapter_notifs is False
+            assert (await guilds.get(1)).notifications_channel_id == 100
+        finally:
+            await pool.close()
+
+    asyncio.run(_run())

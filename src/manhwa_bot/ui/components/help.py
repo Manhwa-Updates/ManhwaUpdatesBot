@@ -132,7 +132,8 @@ def build_help_view(
             "**🔔  Subscribing**\n"
             "• `/subscribe new` — Subscribe to a tracked manga.\n"
             "• `/subscribe delete` — Unsubscribe from a manga.\n"
-            "• `/subscribe list` — View your subscriptions."
+            "• `/subscribe list` — View your subscriptions.\n"
+            "• `/inbox` — View and clear new chapter releases."
         )
     )
     container.add_item(small_separator())

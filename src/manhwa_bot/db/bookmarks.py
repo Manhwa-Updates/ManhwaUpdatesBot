@@ -45,20 +45,34 @@ class BookmarkStore:
         folder: str = "Reading",
         last_read_chapter: str | None = None,
         last_read_index: int | None = None,
-    ) -> None:
-        await self._pool.execute(
+        *,
+        only_advance: bool = False,
+    ) -> bool:
+        cursor = await self._pool.execute(
             """
             INSERT INTO bookmarks
               (user_id, website_key, url_name, folder, last_read_chapter, last_read_index)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, website_key, url_name) DO UPDATE SET
-              folder            = excluded.folder,
+              folder            = CASE WHEN ? THEN bookmarks.folder ELSE excluded.folder END,
               last_read_chapter = excluded.last_read_chapter,
               last_read_index   = excluded.last_read_index,
               updated_at        = CURRENT_TIMESTAMP
+            WHERE NOT ? OR bookmarks.last_read_index IS NULL
+              OR excluded.last_read_index > bookmarks.last_read_index
             """,
-            (user_id, website_key, url_name, folder, last_read_chapter, last_read_index),
+            (
+                user_id,
+                website_key,
+                url_name,
+                folder,
+                last_read_chapter,
+                last_read_index,
+                only_advance,
+                only_advance,
+            ),
         )
+        return cursor.rowcount == 1
 
     async def get_bookmark(self, user_id: int, website_key: str, url_name: str) -> Bookmark | None:
         row = await self._pool.fetchone(

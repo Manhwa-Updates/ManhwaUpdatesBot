@@ -137,6 +137,7 @@ def _build_settings_container(
     )
     auto_create = _bool_emoji(bool(settings and settings.auto_create_role))
     paid = _bool_emoji(bool(settings and settings.paid_chapter_notifs))
+    grouped = _bool_emoji(bool(settings and settings.group_chapter_notifications))
     nsfw_mode_value = settings.nsfw_spoiler_mode if settings is not None else "always"
     nsfw_mode_label = next(
         (lbl for v, lbl, _ in _NSFW_MODE_OPTIONS if v == nsfw_mode_value), "Always spoiler"
@@ -169,6 +170,8 @@ def _build_settings_container(
         f"-# Pick which buttons appear on update notifications.\n\n"
         f"**💰 Paid Chapter Notifs:** {paid}\n"
         f"-# Notify subscribers about premium / locked chapters.\n\n"
+        f"**📚 Group Chapter Notifications:** {grouped}\n"
+        f"-# Send one ping when several chapters of a series release together.\n\n"
         f"**🔞 NSFW Cover Spoilers:** {nsfw_mode_label}\n"
         f"-# How NSFW/borderline covers are spoilered in this server."
     )
@@ -201,6 +204,7 @@ _SETTING_BOT_MANAGER_ROLE = "bot_manager_role"
 _SETTING_AUTO_CREATE_ROLE = "auto_create_role"
 _SETTING_UPDATE_BUTTONS = "update_buttons"
 _SETTING_PAID_CHAPTER_NOTIFS = "paid_chapter_notifs"
+_SETTING_GROUP_CHAPTERS = "group_chapter_notifications"
 _SETTING_SCANLATOR_CHANNELS = "scanlator_channels"
 _SETTING_NSFW_SPOILER = "nsfw_spoiler_mode"
 
@@ -219,6 +223,7 @@ _BOOL_SETTINGS = frozenset(
     {
         _SETTING_AUTO_CREATE_ROLE,
         _SETTING_PAID_CHAPTER_NOTIFS,
+        _SETTING_GROUP_CHAPTERS,
     }
 )
 _CHANNEL_SETTINGS = frozenset({_SETTING_NOTIFICATIONS_CHANNEL, _SETTING_SYSTEM_ALERTS_CHANNEL})
@@ -272,6 +277,12 @@ _MAIN_OPTIONS: list[discord.SelectOption] = [
         value=_SETTING_PAID_CHAPTER_NOTIFS,
         emoji="💵",
         description="Send notifications for paid / locked chapters.",
+    ),
+    discord.SelectOption(
+        label="Group Chapter Notifications",
+        value=_SETTING_GROUP_CHAPTERS,
+        emoji="📚",
+        description="Send one ping when several chapters of a series release together.",
     ),
     discord.SelectOption(
         label="NSFW cover spoilers",
@@ -502,6 +513,8 @@ class SettingsLayoutView(BaseLayoutView):
             return self._settings.auto_create_role
         if setting == _SETTING_PAID_CHAPTER_NOTIFS:
             return self._settings.paid_chapter_notifs
+        if setting == _SETTING_GROUP_CHAPTERS:
+            return self._settings.group_chapter_notifications
         return False
 
     # ---- dynamic picker callbacks --------------------------------------
@@ -562,6 +575,8 @@ class SettingsLayoutView(BaseLayoutView):
             await self._store.set_auto_create_role(self._guild_id, enabled)
         elif self._selected_setting == _SETTING_PAID_CHAPTER_NOTIFS:
             await self._store.set_paid_chapter_notifs(self._guild_id, enabled)
+        elif self._selected_setting == _SETTING_GROUP_CHAPTERS:
+            await self._store.set_group_chapter_notifications(self._guild_id, enabled)
         await self._refresh(interaction)
 
     async def _on_buttons_picked(self, interaction: discord.Interaction) -> None:
@@ -954,6 +969,7 @@ class DmSettingsLayoutView(BaseLayoutView):
         self._store = DmSettingsStore(bot.db)
         self._notifications_enabled = True
         self._paid_chapter_notifs = True
+        self._group_chapter_notifications = False
         self._update_buttons: frozenset[str] = frozenset(UPDATE_BUTTON_KEYS)
         self._nsfw_spoiler_mode = "always"
 
@@ -962,6 +978,7 @@ class DmSettingsLayoutView(BaseLayoutView):
         if record is not None:
             self._notifications_enabled = record.notifications_enabled
             self._paid_chapter_notifs = record.paid_chapter_notifs
+            self._group_chapter_notifications = record.group_chapter_notifications
             self._update_buttons = record.update_buttons
             self._nsfw_spoiler_mode = record.nsfw_spoiler_mode
         self._rebuild()
@@ -980,6 +997,8 @@ class DmSettingsLayoutView(BaseLayoutView):
             "-# Pick which buttons appear on chapter updates in DMs.\n\n"
             f"**💰 Paid Chapter Notifs:** {_bool_emoji(self._paid_chapter_notifs)}\n"
             "-# Notify me about premium / locked chapters.\n\n"
+            f"**📚 Group Chapter Notifications:** {_bool_emoji(self._group_chapter_notifications)}\n"
+            "-# Send one DM when several chapters of a series release together.\n\n"
             f"**🔞 NSFW Cover Spoilers:** "
             f"{next((lbl for v, lbl, _ in _NSFW_MODE_OPTIONS if v == self._nsfw_spoiler_mode), 'Always spoiler')}\n"
             "-# How NSFW/borderline covers are spoilered in your DMs."
@@ -1010,6 +1029,14 @@ class DmSettingsLayoutView(BaseLayoutView):
         )
         paid_btn.callback = self._toggle_paid  # type: ignore[assignment]
         toggles_row.add_item(paid_btn)
+
+        grouped_btn = discord.ui.Button(
+            emoji="📚",
+            label=f"Group Chapters: {_bool_emoji(self._group_chapter_notifications)}",
+            style=discord.ButtonStyle.secondary,
+        )
+        grouped_btn.callback = self._toggle_grouped_chapters  # type: ignore[assignment]
+        toggles_row.add_item(grouped_btn)
         container.add_item(small_separator())
         container.add_item(toggles_row)
 
@@ -1065,6 +1092,13 @@ class DmSettingsLayoutView(BaseLayoutView):
     async def _toggle_paid(self, interaction: discord.Interaction) -> None:
         self._paid_chapter_notifs = not self._paid_chapter_notifs
         await self._store.set_paid_chapter_notifs(self._user_id, self._paid_chapter_notifs)
+        self._rebuild()
+        await interaction.response.edit_message(view=self)
+
+    async def _toggle_grouped_chapters(self, interaction: discord.Interaction) -> None:
+        enabled = not self._group_chapter_notifications
+        await self._store.set_group_chapter_notifications(self._user_id, enabled)
+        self._group_chapter_notifications = enabled
         self._rebuild()
         await interaction.response.edit_message(view=self)
 
