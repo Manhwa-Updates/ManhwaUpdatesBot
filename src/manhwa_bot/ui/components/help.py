@@ -25,11 +25,9 @@ DEFAULT_INVITE_URL = (
     "https://discord.com/api/oauth2/authorize?client_id=1031998059447590955"
     "&permissions=412854111296&scope=bot%20applications.commands"
 )
-DEFAULT_GITHUB_URL = "https://github.com/MooshiMochi/ManhwaUpdatesBot"
-DEFAULT_TOS_URL = "https://github.com/MooshiMochi/ManhwaUpdatesBot/blob/main/.discord/terms.md"
-DEFAULT_PRIVACY_URL = (
-    "https://github.com/MooshiMochi/ManhwaUpdatesBot/blob/main/.discord/privacy.md"
-)
+DEFAULT_GITHUB_URL = "https://github.com/Manhwa-Updates/ManhwaUpdatesBot"
+DEFAULT_TOS_URL = f"{DEFAULT_GITHUB_URL}/blob/main/.discord/terms.md"
+DEFAULT_PRIVACY_URL = f"{DEFAULT_GITHUB_URL}/blob/main/.discord/privacy.md"
 DEFAULT_PATREON_URL = "https://www.patreon.com/mooshi69"
 DEFAULT_KOFI_URL = "https://ko-fi.com/mooshi69"
 
