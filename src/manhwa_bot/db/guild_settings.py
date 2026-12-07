@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .pool import DbPool
 
@@ -13,6 +13,20 @@ _VALID_UPDATE_BUTTONS: frozenset[str] = frozenset(
 )
 
 _VALID_NSFW_SPOILER_MODES: frozenset[str] = frozenset({"always", "never", "nsfw_channel_aware"})
+
+_GUILD_PATCH_FIELDS = frozenset(
+    {
+        "notifications_channel_id",
+        "system_alerts_channel_id",
+        "default_ping_role_id",
+        "bot_manager_role_id",
+        "auto_create_role",
+        "paid_chapter_notifs",
+        "update_buttons",
+        "nsfw_spoiler_mode",
+        "group_chapter_notifications",
+    }
+)
 
 
 def _clean_nsfw_mode(value: object) -> str:
@@ -34,6 +48,53 @@ def _serialize_update_buttons(keys: Iterable[str]) -> str:
     order = ("mark_read", "bookmark", "subscribe", "open_chapter")
     valid_sorted = [k for k in order if k in valid]
     return ",".join(valid_sorted)
+
+
+async def _patch_settings_row(
+    pool: DbPool,
+    table: Literal["guild_settings", "dm_settings"],
+    id_column: Literal["guild_id", "user_id"],
+    owner_id: int,
+    changes: Mapping[str, Any],
+    allowed_fields: frozenset[str],
+    *,
+    allow_create: bool = True,
+) -> bool:
+    if not changes:
+        return False
+    if unknown := changes.keys() - allowed_fields:
+        raise ValueError(f"Unknown settings fields: {', '.join(sorted(unknown))}")
+
+    encoded = dict(changes)
+    if "update_buttons" in encoded:
+        encoded["update_buttons"] = _serialize_update_buttons(encoded["update_buttons"])
+    if "nsfw_spoiler_mode" in encoded:
+        encoded["nsfw_spoiler_mode"] = _clean_nsfw_mode(encoded["nsfw_spoiler_mode"])
+
+    # Table/key names are constants at each call site. Column names come from the
+    # store's allowlist, and all submitted values are bound parameters.
+    if allow_create:
+        columns = ", ".join(encoded)
+        placeholders = ", ".join("?" for _ in encoded)
+        assignments = ", ".join(f"{key} = excluded.{key}" for key in encoded)
+        sql = (
+            f"INSERT INTO {table} ({id_column}, {columns}) VALUES (?, {placeholders}) "
+            f"ON CONFLICT({id_column}) DO UPDATE SET {assignments}, updated_at = CURRENT_TIMESTAMP"
+        )
+        params = (owner_id, *encoded.values())
+    else:
+        assignments = ", ".join(f"{key} = ?" for key in encoded)
+        sql = (
+            f"UPDATE {table} SET {assignments}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE {id_column} = ?"
+        )
+        params = (*encoded.values(), owner_id)
+
+    cursor = await pool.execute(sql, params)
+    try:
+        return cursor.rowcount == 1
+    finally:
+        await cursor.close()
 
 
 @dataclass(frozen=True)
@@ -83,6 +144,20 @@ class GuildSettingsStore:
             "SELECT * FROM guild_settings WHERE guild_id = ?", (guild_id,)
         )
         return _row_to_settings(row) if row else None
+
+    async def patch(
+        self, guild_id: int, changes: Mapping[str, Any], *, allow_create: bool = True
+    ) -> bool:
+        """Write selected settings atomically and report whether a row was written."""
+        return await _patch_settings_row(
+            self._pool,
+            "guild_settings",
+            "guild_id",
+            guild_id,
+            changes,
+            _GUILD_PATCH_FIELDS,
+            allow_create=allow_create,
+        )
 
     async def upsert(self, settings: GuildSettings) -> None:
         await self._pool.execute(

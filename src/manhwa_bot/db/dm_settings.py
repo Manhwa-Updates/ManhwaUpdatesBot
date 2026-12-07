@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,9 +10,20 @@ from .guild_settings import (
     _clean_nsfw_mode,
     _optional_row,
     _parse_update_buttons,
+    _patch_settings_row,
     _serialize_update_buttons,
 )
 from .pool import DbPool
+
+_DM_PATCH_FIELDS = frozenset(
+    {
+        "notifications_enabled",
+        "paid_chapter_notifs",
+        "update_buttons",
+        "nsfw_spoiler_mode",
+        "group_chapter_notifications",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +56,12 @@ class DmSettingsStore:
     async def get(self, user_id: int) -> DmSettings | None:
         row = await self._pool.fetchone("SELECT * FROM dm_settings WHERE user_id = ?", (user_id,))
         return _row_to_dm_settings(row) if row else None
+
+    async def patch(self, user_id: int, changes: Mapping[str, Any]) -> bool:
+        """Write selected settings atomically and report whether a row was written."""
+        return await _patch_settings_row(
+            self._pool, "dm_settings", "user_id", user_id, changes, _DM_PATCH_FIELDS
+        )
 
     async def upsert(self, settings: DmSettings) -> None:
         await self._pool.execute(
