@@ -4,7 +4,9 @@ Your privacy is important to us. It is Manhwa Updates Bot's policy to respect yo
 applicable law and regulation regarding any personal information we may collect about you, including across our
 Manhwa Updates Bot, and other services we own and operate.
 
-This policy is effective as of 19 January 2024 and was last updated on 19 January 2024.
+This policy is effective as of 19 January 2024 and was last updated on 5 December 2026.
+
+The current Privacy Policy is published in the [Manhwa Updates Bot repository](https://github.com/Manhwa-Updates/ManhwaUpdatesBot/blob/main/.discord/privacy.md).
 
 ## Information We Collect
 

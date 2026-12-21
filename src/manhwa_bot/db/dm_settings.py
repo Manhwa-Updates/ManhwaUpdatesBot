@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,9 +10,20 @@ from .guild_settings import (
     _clean_nsfw_mode,
     _optional_row,
     _parse_update_buttons,
+    _patch_settings_row,
     _serialize_update_buttons,
 )
 from .pool import DbPool
+
+_DM_PATCH_FIELDS = frozenset(
+    {
+        "notifications_enabled",
+        "paid_chapter_notifs",
+        "update_buttons",
+        "nsfw_spoiler_mode",
+        "group_chapter_notifications",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +34,7 @@ class DmSettings:
     update_buttons: frozenset[str]
     updated_at: str
     nsfw_spoiler_mode: str = "always"
+    group_chapter_notifications: bool = False
 
 
 def _row_to_dm_settings(row: Any) -> DmSettings:
@@ -33,6 +45,7 @@ def _row_to_dm_settings(row: Any) -> DmSettings:
         update_buttons=_parse_update_buttons(row["update_buttons"]),
         updated_at=row["updated_at"],
         nsfw_spoiler_mode=_clean_nsfw_mode(_optional_row(row, "nsfw_spoiler_mode")),
+        group_chapter_notifications=bool(_optional_row(row, "group_chapter_notifications")),
     )
 
 
@@ -44,18 +57,25 @@ class DmSettingsStore:
         row = await self._pool.fetchone("SELECT * FROM dm_settings WHERE user_id = ?", (user_id,))
         return _row_to_dm_settings(row) if row else None
 
+    async def patch(self, user_id: int, changes: Mapping[str, Any]) -> bool:
+        """Write selected settings atomically and report whether a row was written."""
+        return await _patch_settings_row(
+            self._pool, "dm_settings", "user_id", user_id, changes, _DM_PATCH_FIELDS
+        )
+
     async def upsert(self, settings: DmSettings) -> None:
         await self._pool.execute(
             """
             INSERT INTO dm_settings
               (user_id, notifications_enabled, paid_chapter_notifs, update_buttons,
-               nsfw_spoiler_mode)
-            VALUES (?, ?, ?, ?, ?)
+               nsfw_spoiler_mode, group_chapter_notifications)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
               notifications_enabled = excluded.notifications_enabled,
               paid_chapter_notifs   = excluded.paid_chapter_notifs,
               update_buttons        = excluded.update_buttons,
               nsfw_spoiler_mode     = excluded.nsfw_spoiler_mode,
+              group_chapter_notifications = excluded.group_chapter_notifications,
               updated_at            = CURRENT_TIMESTAMP
             """,
             (
@@ -64,7 +84,20 @@ class DmSettingsStore:
                 int(settings.paid_chapter_notifs),
                 _serialize_update_buttons(settings.update_buttons),
                 _clean_nsfw_mode(settings.nsfw_spoiler_mode),
+                int(settings.group_chapter_notifications),
             ),
+        )
+
+    async def set_group_chapter_notifications(self, user_id: int, enabled: bool) -> None:
+        await self._pool.execute(
+            """
+            INSERT INTO dm_settings (user_id, group_chapter_notifications)
+            VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+              group_chapter_notifications = excluded.group_chapter_notifications,
+              updated_at = CURRENT_TIMESTAMP
+            """,
+            (user_id, int(enabled)),
         )
 
     async def set_nsfw_spoiler_mode(self, user_id: int, mode: str) -> None:

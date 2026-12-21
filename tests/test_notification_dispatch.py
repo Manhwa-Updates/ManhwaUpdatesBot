@@ -23,6 +23,7 @@ from manhwa_bot.config import (
     PremiumConfig,
     SupportedWebsitesCacheConfig,
 )
+from manhwa_bot.db.bookmarks import BookmarkStore
 from manhwa_bot.db.dm_settings import DmSettingsStore
 from manhwa_bot.db.guild_settings import GuildSettings, GuildSettingsStore
 from manhwa_bot.db.migrate import apply_pending
@@ -860,6 +861,483 @@ def test_terminal_status_change_dispatch_removes_local_tracking_and_subscription
             assert user.send.await_count == 1
             assert await TrackedStore(bot.db).find("comick", "demo") is None
             assert await subs.list_subscribers_for_series("comick", "demo") == []
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_release_grouping_respects_recipient_settings_and_chapter_filters() -> None:
+    async def _run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            guilds = GuildSettingsStore(bot.db)
+            dms = DmSettingsStore(bot.db)
+            channels = {guild_id: _make_channel() for guild_id in (100, 200)}
+            bot.get_channel.side_effect = channels.get
+            user = SimpleNamespace(send=AsyncMock())
+            bot.fetch_user.return_value = user
+            await _seed_tracked(bot.db, guild_ids=[100, 200], ping_role_id=42)
+            for guild_id in channels:
+                await guilds.set_notifications_channel(guild_id, guild_id)
+                channels[guild_id].guild = None
+            bot.get_guild = MagicMock(return_value=None)
+            await guilds.set_group_chapter_notifications(100, True)
+            await guilds.set_paid_chapter_notifs(100, False)
+            await dms.set_group_chapter_notifications(300, True)
+            await SubscriptionStore(bot.db).subscribe(300, 0, "comick", "demo")
+
+            records = []
+            for index in range(1, 4):
+                record = _payload(premium=index == 2)
+                record["id"] = index
+                record["chapter_index"] = index
+                record["payload"]["chapter"].update(
+                    index=index, name=f"Episode {index}", url=f"https://example.com/demo/{index}"
+                )
+                records.append(record)
+
+            await cog.dispatch_batch(records)
+
+            assert channels[100].send.await_count == 1
+            grouped = channels[100].send.await_args.kwargs["view"]
+            assert _top_level_text(grouped) == ["<@&42>"]
+            assert "[Episode 1](https://example.com/demo/1)" in _all_text(grouped)
+            assert "[Episode 3](https://example.com/demo/3)" in _all_text(grouped)
+            assert "Episode 2" not in _all_text(grouped)
+            button_ids = _button_custom_ids(grouped)
+            assert len(set(button_ids)) == len(button_ids) == 7
+            assert sum(custom_id.startswith("mu:u:lr:") for custom_id in button_ids) == 1
+
+            assert channels[200].send.await_count == 3
+            assert all(
+                _top_level_text(call.kwargs["view"]) == ["<@&42>"]
+                for call in channels[200].send.await_args_list
+            )
+            assert user.send.await_count == 1
+            assert "Episode 2" in _all_text(user.send.await_args.kwargs["view"])
+            assert (
+                await TrackedStore(bot.db).find("comick", "demo")
+            ).last_chapter_text == "Episode 3"
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_inbox_is_private_and_dismisses_without_a_dm() -> None:
+    async def run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            await bot.db.execute(
+                "INSERT INTO subscriptions VALUES (300, 0, 'comick', 'demo', '2026-04-25')"
+            )
+            await DmSettingsStore(bot.db).set_notifications_enabled(300, False)
+            await cog.dispatch(_payload())
+            bot.fetch_user.assert_not_awaited()
+
+            interaction = SimpleNamespace(
+                user=SimpleNamespace(id=300),
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await cog.inbox.callback(cog, interaction)
+            assert interaction.response.defer.await_args.kwargs["ephemeral"] is True
+            view = interaction.edit_original_response.await_args.kwargs["view"]
+            assert "Chapter 1" in _all_text(view)
+
+            dismiss = next(
+                item for item in view.walk_children() if getattr(item, "label", "") == "Dismiss"
+            )
+            click = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
+            await dismiss.callback(click)
+            assert "You're all caught up" in _all_text(view)
+
+            await cog.inbox.callback(cog, interaction)
+            view = interaction.edit_original_response.await_args.kwargs["view"]
+            assert "You're all caught up" in _all_text(view)
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
+
+
+def test_inbox_shows_one_cover_and_action_set_for_a_series() -> None:
+    async def run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            await bot.db.execute(
+                "INSERT INTO subscriptions VALUES (300, 0, 'comick', 'demo', '2026-04-25')"
+            )
+            await DmSettingsStore(bot.db).set_notifications_enabled(300, False)
+            cover_url = "https://example.com/demo-cover.jpg"
+            records = []
+            for index in (1, 2):
+                record = _payload()
+                record["id"] = index
+                record["payload"].update(cover_url=cover_url, is_nsfw=True)
+                record["payload"]["chapter"].update(index=index, name=f"Episode {index}")
+                records.append(record)
+            await cog.dispatch_batch(records)
+
+            interaction = SimpleNamespace(
+                user=SimpleNamespace(id=300),
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await cog.inbox.callback(cog, interaction)
+            view = interaction.edit_original_response.await_args.kwargs["view"]
+            assert "Episode 1" in _all_text(view) and "Episode 2" in _all_text(view)
+            covers = [
+                item for item in view.walk_children() if isinstance(item, discord.ui.Thumbnail)
+            ]
+            assert [(item.media.url, item.spoiler) for item in covers] == [(cover_url, True)]
+            actions = [
+                item.label for item in view.walk_children() if isinstance(item, discord.ui.Button)
+            ]
+            assert actions.count("Mark Read") == actions.count("Dismiss") == 1
+            picker = next(
+                item
+                for item in view.walk_children()
+                if isinstance(item, discord.ui.Select) and item.placeholder == "Choose a chapter"
+            )
+            click = SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock()), data={"values": ["2"]}
+            )
+            await picker.callback(click)
+            dismiss = next(
+                item for item in view.walk_children() if getattr(item, "label", "") == "Dismiss"
+            )
+            await dismiss.callback(click)
+            assert "Episode 1" in _all_text(view) and "Episode 2" not in _all_text(view)
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
+
+
+def test_inbox_mark_read_edits_in_place_without_pulling_from_next_page() -> None:
+    async def run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            await bot.db.execute(
+                """INSERT INTO subscriptions VALUES
+                   (300, 0, 'comick', 'demo', '2026-04-25'),
+                   (300, 0, 'comick', 'other', '2026-04-25')"""
+            )
+            await DmSettingsStore(bot.db).set_notifications_enabled(300, False)
+            other = _payload(url_name="other")
+            other["payload"]["series_title"] = "Other series"
+            await cog.dispatch(other)
+
+            records = []
+            for index in range(73, 77):
+                record = _payload()
+                record["id"] = index
+                record["payload"]["chapter"].update(index=index, name=f"Chapter {index}")
+                records.append(record)
+            await cog.dispatch_batch(records)
+            bot.crawler = SimpleNamespace(
+                request=AsyncMock(
+                    return_value={
+                        "chapters": [record["payload"]["chapter"] for record in records],
+                    }
+                )
+            )
+
+            user = SimpleNamespace(id=300)
+            origin = SimpleNamespace(
+                user=user,
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            click = SimpleNamespace(
+                client=bot,
+                user=user,
+                response=SimpleNamespace(defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            await cog.inbox.callback(cog, origin)
+            view = origin.edit_original_response.await_args.kwargs["view"]
+
+            def layout_picker() -> discord.ui.Select:
+                return next(
+                    item
+                    for item in view.walk_children()
+                    if isinstance(item, discord.ui.Select) and item.placeholder == "Series per page"
+                )
+
+            def button(label: str) -> discord.ui.Button:
+                return next(
+                    item
+                    for item in view.walk_children()
+                    if isinstance(item, discord.ui.Button) and item.label == label
+                )
+
+            assert "Chapter 73" in _all_text(view) and "Other series" in _all_text(view)
+            click.data = {"values": ["1"]}
+            await layout_picker().callback(click)
+            assert "Chapter 73" in _all_text(view) and "Other series" not in _all_text(view)
+            click.response.defer.reset_mock()
+            await button("Mark Read").callback(click)
+            visible = _all_text(view)
+            assert "Last read: Chapter 73" in visible and "Chapter 74" in visible
+            assert "• Chapter 73" not in visible and "• [Chapter 73]" not in visible
+            assert "Other series" not in visible
+            click.response.defer.assert_awaited_once_with()
+            click.followup.send.assert_not_awaited()
+            await button("Next").callback(click)
+            assert "Other series" in _all_text(view)
+            await button("Previous").callback(click)
+            assert "Chapter 74" in _all_text(view) and "Other series" not in _all_text(view)
+            assert button("Previous").disabled
+            assert not button("Next").disabled
+            assert not any(getattr(item, "label", "") == "Refresh" for item in view.walk_children())
+            assert "Other series" not in _all_text(view)
+            click.data = {"values": ["all"]}
+            await layout_picker().callback(click)
+            assert "Other series" in _all_text(view)
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
+
+
+def test_inbox_all_keeps_overflow_series_and_chapters_accessible() -> None:
+    async def run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            await DmSettingsStore(bot.db).set_notifications_enabled(300, False)
+            for number in range(1, 6):
+                slug = f"series-{number}"
+                await bot.db.execute(
+                    "INSERT INTO subscriptions VALUES (300, 0, 'comick', ?, '2026-04-25')",
+                    (slug,),
+                )
+                records = []
+                for index in range(1, 7):
+                    record = _payload(url_name=slug)
+                    record["id"] = number * 10 + index
+                    record["payload"].update(
+                        series_title=f"Series {number}",
+                        cover_url="https://example.com/cover.jpg",
+                    )
+                    record["payload"]["chapter"].update(index=index, name=f"Episode {index}")
+                    records.append(record)
+                await cog.dispatch_batch(records)
+
+            origin = SimpleNamespace(
+                user=SimpleNamespace(id=300),
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await cog.inbox.callback(cog, origin)
+            view = origin.edit_original_response.await_args.kwargs["view"]
+            click = SimpleNamespace(
+                response=SimpleNamespace(defer=AsyncMock()), data={"values": ["older"]}
+            )
+            first_card = next(
+                item for item in view.children if isinstance(item, discord.ui.Container)
+            )
+            chapter_picker = next(
+                item for item in first_card.walk_children() if isinstance(item, discord.ui.Select)
+            )
+            assert "Episode 1" not in _all_text(view)
+            await chapter_picker.callback(click)
+            assert "Episode 1" in _all_text(view)
+            assert len(list(view.walk_children())) <= 40 and view.content_length() <= 4000
+            text = _all_text(view)
+            assert "Series 5" in text and "Series 3" in text and "Series 2" not in text
+            next_page = next(
+                item for item in view.walk_children() if getattr(item, "label", "") == "Next"
+            )
+            await next_page.callback(click)
+            text = _all_text(view)
+            assert "Series 2" in text and "Series 1" in text and "Series 3" not in text
+            assert any(
+                item.label == "Next" and item.disabled
+                for item in view.walk_children()
+                if isinstance(item, discord.ui.Button)
+            )
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
+
+
+def test_inbox_shows_saved_progress_and_the_gap_before_notified_chapters() -> None:
+    async def run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            await bot.db.execute(
+                "INSERT INTO subscriptions VALUES (300, 0, 'comick', 'demo', '2026-04-25')"
+            )
+            await DmSettingsStore(bot.db).set_notifications_enabled(300, False)
+            await BookmarkStore(bot.db).upsert_bookmark(
+                300, "comick", "demo", last_read_chapter="Chapter 202", last_read_index=602
+            )
+            catalog = [
+                {
+                    "chapter_index": chapter * 3 - 4,
+                    "name": f"Chapter {chapter}",
+                    "url": f"https://example.com/demo/{chapter}",
+                }
+                for chapter in range(202, 209)
+            ]
+            bot.crawler = SimpleNamespace(request=AsyncMock(return_value={"chapters": catalog}))
+            for index, chapter in enumerate(catalog[3:], 1):
+                record = _payload()
+                record["id"] = index
+                record["payload"]["chapter"] = {**chapter, "index": chapter["chapter_index"]}
+                await cog.dispatch(record)
+
+            interaction = SimpleNamespace(
+                user=SimpleNamespace(id=300),
+                guild=SimpleNamespace(
+                    emojis=[discord.PartialEmoji(name="inbox_next_read", id=4321)]
+                ),
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await cog.inbox.callback(cog, interaction)
+            view = interaction.edit_original_response.await_args.kwargs["view"]
+            text = _all_text(view)
+            assert "Last read: Chapter 202" in text
+            assert "<:inbox_next_read:4321> [Chapter 203]" in text
+            assert text.index("Chapter 203") < text.index("\n…\n") < text.index("Chapter 205")
+            assert text.index("Chapter 205") < text.index("Chapter 208")
+            assert "Chapter 204" not in text
+            assert any(
+                item.label == "Previous" and item.disabled
+                for item in view.walk_children()
+                if isinstance(item, discord.ui.Button)
+            )
+            assert any(
+                item.label == "Next" and item.disabled
+                for item in view.walk_children()
+                if isinstance(item, discord.ui.Button)
+            )
+            await BookmarkStore(bot.db).upsert_bookmark(
+                300, "comick", "demo", last_read_chapter="Chapter 204"
+            )
+            await cog.inbox.callback(cog, interaction)
+            view = interaction.edit_original_response.await_args.kwargs["view"]
+            text = _all_text(view)
+            assert "Last read: Chapter 204" in text
+            assert "<:inbox_next_read:4321> [Chapter 205]" in text
+            assert text.count("Chapter 205") == 1 and "\n…\n" not in text
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
+
+
+def test_inbox_mark_read_confirms_skips_then_refreshes_progress() -> None:
+    async def run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            await bot.db.execute(
+                "INSERT INTO subscriptions VALUES (300, 0, 'comick', 'demo', '2026-04-25')"
+            )
+            await DmSettingsStore(bot.db).set_notifications_enabled(300, False)
+            record = _payload()
+            await cog.dispatch(record)
+            bot.crawler = SimpleNamespace(
+                request=AsyncMock(
+                    return_value={
+                        "chapters": [
+                            {"index": 0, "name": "Prologue", "url": "https://example.com/demo/0"},
+                            record["payload"]["chapter"],
+                        ],
+                    }
+                )
+            )
+            user = SimpleNamespace(id=300)
+            origin = SimpleNamespace(
+                user=user,
+                response=SimpleNamespace(defer=AsyncMock()),
+                edit_original_response=AsyncMock(),
+            )
+            await cog.inbox.callback(cog, origin)
+            view = origin.edit_original_response.await_args.kwargs["view"]
+            mark_read = next(
+                item for item in view.walk_children() if getattr(item, "label", "") == "Mark Read"
+            )
+            click = SimpleNamespace(
+                client=bot,
+                user=user,
+                response=SimpleNamespace(defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            await mark_read.callback(click)
+
+            bookmarks = BookmarkStore(bot.db)
+            assert await bookmarks.get_bookmark(300, "comick", "demo") is None
+            confirmation = click.followup.send.await_args.kwargs["view"]
+            assert "Prologue" in _all_text(confirmation)
+            proceed = next(
+                item
+                for item in confirmation.walk_children()
+                if getattr(item, "label", "") == "Proceed"
+            )
+            click.response.edit_message = AsyncMock()
+            await proceed.callback(click)
+            bookmark = await bookmarks.get_bookmark(300, "comick", "demo")
+            assert bookmark is not None and bookmark.last_read_chapter == "Chapter 1"
+            assert "You're all caught up" in _all_text(view)
+            assert not await bookmarks.upsert_bookmark(
+                300, "comick", "demo", last_read_index=0, only_advance=True
+            )
+            assert await bookmarks.get_bookmark(300, "comick", "demo") == bookmark
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
+
+
+def test_long_grouped_release_only_pings_in_first_message() -> None:
+    async def _run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            channel = _make_channel()
+            channel.guild = None
+            bot.get_guild = MagicMock(return_value=None)
+            bot.get_channel.return_value = channel
+            guilds = GuildSettingsStore(bot.db)
+            await guilds.set_notifications_channel(100, 100)
+            await guilds.set_group_chapter_notifications(100, True)
+            await _seed_tracked(bot.db, guild_ids=[100], ping_role_id=42)
+
+            records = []
+            for index in range(1, 8):
+                record = _payload()
+                record["id"] = index
+                record["payload"]["chapter"].update(
+                    index=index, name=f"Episode {index}", url=f"https://example.com/demo/{index}"
+                )
+                records.append(record)
+
+            await cog.dispatch_batch(records)
+
+            first, continuation = [call.kwargs for call in channel.send.await_args_list]
+            assert _top_level_text(first["view"]) == ["<@&42>"]
+            assert _top_level_text(continuation["view"]) == []
+            assert continuation["silent"] is True
+            assert continuation["allowed_mentions"].to_dict()["parse"] == []
+            assert len(list(first["view"].walk_children())) <= 40
+            assert "Episode 7" in _all_text(continuation["view"])
+            assert not any(
+                custom_id.startswith("mu:u:lr:")
+                for custom_id in _button_custom_ids(continuation["view"])
+            )
         finally:
             await bot.db.close()
             tmp.cleanup()

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from manhwa_bot.cogs.updates import _same_chapter_release
 from manhwa_bot.config import CrawlerConfig
 from manhwa_bot.crawler.client import CrawlerClient
 from manhwa_bot.crawler.notifications import NotificationConsumer
@@ -77,7 +78,9 @@ def _record(rid: int, *, website_key: str = "comick", url_name: str = "demo") ->
     }
 
 
-def _make_handler(scripted_pages: list[list[dict]], *, ack_log: list[int]):
+def _make_handler(
+    scripted_pages: list[list[dict]], *, ack_log: list[int], live_after_ack: tuple[dict, ...] = ()
+):
     """Server that replies to each notifications_list with the next scripted page."""
     page_iter = iter(scripted_pages)
 
@@ -111,6 +114,11 @@ def _make_handler(scripted_pages: list[list[dict]], *, ack_log: list[int]):
                 )
             elif mtype == "notifications_ack":
                 ack_log.append(int(payload["last_notification_id"]))
+                if len(ack_log) == 1:
+                    for record in live_after_ack:
+                        await ws.send_json(
+                            {"type": "notification_event", "data": {"notification": record}}
+                        )
                 await ws.send_str(
                     json.dumps(
                         {
@@ -592,6 +600,110 @@ def test_reconnect_resumes_from_last_acked() -> None:
             assert dispatched == [1, 2, 3]
             assert consumer.last_acked == 3
             assert ack_log[-1] == 3
+        finally:
+            await consumer.stop()
+            await client.stop()
+            await pool.close()
+            tmp.cleanup()
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_chapter_releases_group_across_replay_pages_and_live_pushes() -> None:
+    async def _run() -> None:
+        first, second, third, live_first, live_second, other = [_record(i) for i in range(1, 7)]
+        second["created_at"] = "2026-04-26T00:00:00.000001+00:00"
+        third["created_at"] = "2026-04-26T00:00:00.000003+00:00"
+        live_first["created_at"] = other["created_at"] = "2026-04-26T01:00:00+00:00"
+        live_second["created_at"] = "2026-04-26T01:00:00.000001+00:00"
+        other["payload"]["website_key"] = "another_source"
+        ack_log: list[int] = []
+        handler = _make_handler(
+            [[first, second], [third]],
+            ack_log=ack_log,
+            live_after_ack=(live_first, live_second, other),
+        )
+        runner, url = await _start_server(handler)
+        pool, tmp = await _open_db()
+        client = CrawlerClient(_config(url))
+        delivered: list[list[int]] = []
+        done = asyncio.Event()
+
+        async def dispatch(record: dict) -> None:
+            await dispatch_batch([record])
+
+        async def dispatch_batch(records: list[dict]) -> None:
+            delivered.append([record["id"] for record in records])
+            if records[-1]["id"] == 6:
+                done.set()
+
+        try:
+            consumer = NotificationConsumer(
+                client=client,
+                store=ConsumerStateStore(pool),
+                consumer_key="test",
+                dispatch=dispatch,
+                dispatch_batch=dispatch_batch,
+                can_batch=_same_chapter_release,
+                catchup_page_size=2,
+            )
+            await client.start()
+            await consumer.start()
+            await asyncio.wait_for(done.wait(), timeout=3)
+            async with asyncio.timeout(3):
+                while not ack_log or ack_log[-1] != 6:
+                    await asyncio.sleep(0.01)
+            assert delivered == [[1, 2, 3], [4, 5], [6]]
+            assert await ConsumerStateStore(pool).get_last_acked("test") == 6
+            await consumer.stop()
+        finally:
+            await client.stop()
+            await pool.close()
+            tmp.cleanup()
+            await runner.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_live_chapter_pushes_are_grouped_after_catchup_completes() -> None:
+    async def _run() -> None:
+        pool, tmp = await _open_db()
+        ack_log: list[int] = []
+        runner, url = await _start_server(_make_handler([[]], ack_log=ack_log))
+        client = CrawlerClient(_config(url))
+        delivered: list[list[int]] = []
+
+        async def dispatch(record: dict) -> None:
+            delivered.append([record["id"]])
+
+        async def dispatch_batch(records: list[dict]) -> None:
+            delivered.append([record["id"] for record in records])
+
+        consumer = NotificationConsumer(
+            client=client,
+            store=ConsumerStateStore(pool),
+            consumer_key="test",
+            dispatch=dispatch,
+            dispatch_batch=dispatch_batch,
+            can_batch=_same_chapter_release,
+        )
+        try:
+            await client.start()
+            async with asyncio.timeout(3):
+                while not client.connected:
+                    await asyncio.sleep(0.01)
+            await consumer.start()
+            assert consumer._initial_task is not None
+            await consumer._initial_task
+            records = [_record(1), _record(2), _record(3)]
+            records[1]["created_at"] = "2026-04-26T00:00:00.000001+00:00"
+            records[2]["created_at"] = "2026-04-26T00:10:00+00:00"
+            await asyncio.gather(
+                *(consumer._on_push({"data": {"notification": record}}) for record in records)
+            )
+            assert delivered == [[1, 2], [3]]
+            assert await ConsumerStateStore(pool).get_last_acked("test") == 3
         finally:
             await consumer.stop()
             await client.stop()
