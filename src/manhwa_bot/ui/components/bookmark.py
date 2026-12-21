@@ -7,7 +7,7 @@ import difflib
 import logging
 from dataclasses import dataclass, replace
 from functools import wraps
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from weakref import WeakSet
 
 import discord
@@ -297,7 +297,7 @@ def _membership_fresh(method):
 class BookmarkBrowserView(BaseLayoutView):
     """V2 bookmark browser. Visual + text modes, folder select, tracking, subscribe."""
 
-    _active_views: WeakSet[BookmarkBrowserView] = WeakSet()
+    _active_views: ClassVar[WeakSet[BookmarkBrowserView]] = WeakSet()
     _membership_revision = 0
 
     @classmethod
