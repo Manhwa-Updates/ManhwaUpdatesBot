@@ -1,14 +1,20 @@
-"""Settings cog LayoutView replacements (guild settings + DM settings)."""
+"""Server and DM settings panels and scanlator channel overrides."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import defaultdict
+from collections.abc import Awaitable, Callable
+from difflib import get_close_matches
+from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 import discord
 
 from ...checks import can_manage_guild, resolve_member
-from ...db.dm_settings import DmSettingsStore
+from ...db.dm_settings import DmSettings, DmSettingsStore
 from ...db.guild_settings import GuildSettings, GuildSettingsStore
 from .. import emojis
 from .base import (
@@ -18,11 +24,16 @@ from .base import (
     safe_truncate,
     small_separator,
 )
+from .error import build_success_view
 from .notification_buttons import UPDATE_BUTTON_KEYS, UPDATE_BUTTON_LABELS
+from .settings_forms import (
+    NSFW_MODES,
+    ChannelsRolesForm,
+    NotificationSettingsForm,
+    ScanlatorOverrideForm,
+)
 
 _log = logging.getLogger(__name__)
-
-_SCANLATOR_WEBSITE_PAGE_SIZE = 25
 
 _REQUIRED_GUILD_PERMS = discord.Permissions(
     manage_roles=True,
@@ -104,186 +115,100 @@ def collect_warnings(
     return warnings
 
 
+_MANAGE_SETTINGS = (
+    "You need the **Manage Server** permission (or the configured bot manager role) "
+    "to edit server settings."
+)
+
+
+_MANAGE_OVERRIDES = "You need the **Manage Server** permission to edit scanlator overrides."
+
+
+def can_edit_settings(member: discord.Member | None, settings: GuildSettings | None) -> bool:
+    if can_manage_guild(member):
+        return True
+    manager_role_id = settings.bot_manager_role_id if settings else None
+    return bool(member and manager_role_id and any(r.id == manager_role_id for r in member.roles))
+
+
+def _guild_defaults(guild_id: int) -> GuildSettings:
+    return GuildSettings(
+        guild_id=guild_id,
+        notifications_channel_id=None,
+        system_alerts_channel_id=None,
+        default_ping_role_id=None,
+        bot_manager_role_id=None,
+        paid_chapter_notifs=True,
+        auto_create_role=False,
+        update_buttons=frozenset(UPDATE_BUTTON_KEYS),
+        updated_at="",
+    )
+
+
+def _dm_defaults(user_id: int) -> DmSettings:
+    return DmSettings(
+        user_id=user_id,
+        notifications_enabled=True,
+        paid_chapter_notifs=True,
+        update_buttons=frozenset(UPDATE_BUTTON_KEYS),
+        updated_at="",
+    )
+
+
+def _settings_button(
+    label: str,
+    callback: Callable[[discord.Interaction], Awaitable[None]],
+    *,
+    emoji: str,
+    style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+) -> discord.ui.Button:
+    button = discord.ui.Button(label=label, emoji=emoji, style=style)
+    button.callback = callback
+    return button
+
+
 def _bool_emoji(value: bool) -> str:
     return emojis.CHECK if value else emojis.ERROR
 
 
-def _build_settings_container(
-    settings: GuildSettings | None,
-    scanlator_overrides: list[dict],
-    warnings: list[str],
-    *,
-    bot: discord.Client | None,
-) -> discord.ui.Container:
-    notif_ch = (
-        f"<#{settings.notifications_channel_id}>"
-        if settings and settings.notifications_channel_id
-        else "Not set"
-    )
-    alerts_ch = (
-        f"<#{settings.system_alerts_channel_id}>"
-        if settings and settings.system_alerts_channel_id
-        else "Not set"
-    )
-    ping_role = (
-        f"<@&{settings.default_ping_role_id}>"
-        if settings and settings.default_ping_role_id
-        else "Not set"
-    )
-    manager_role = (
-        f"<@&{settings.bot_manager_role_id}>"
-        if settings and settings.bot_manager_role_id
-        else "Not set"
-    )
-    auto_create = _bool_emoji(bool(settings and settings.auto_create_role))
-    paid = _bool_emoji(bool(settings and settings.paid_chapter_notifs))
-    nsfw_mode_value = settings.nsfw_spoiler_mode if settings is not None else "always"
-    nsfw_mode_label = next(
-        (lbl for v, lbl, _ in _NSFW_MODE_OPTIONS if v == nsfw_mode_value), "Always spoiler"
-    )
-    if settings is None or not settings.update_buttons:
-        update_buttons_display = "Disabled"
-    else:
-        labels = [
-            UPDATE_BUTTON_LABELS[k][0] for k in UPDATE_BUTTON_KEYS if k in settings.update_buttons
-        ]
-        update_buttons_display = ", ".join(labels)
+def _enabled(value: bool) -> str:
+    return f"{_bool_emoji(value)} {'On' if value else 'Off'}"
 
-    override_lines = [
-        f"• **{r['website_key']}** → <#{r['channel_id']}>" for r in scanlator_overrides
-    ]
-    overrides_text = "\n".join(override_lines) if override_lines else "*None*"
 
-    body = (
-        f"**#️⃣ Notifications Channel:** {notif_ch}\n"
-        f"-# Chapter update notifications are sent here.\n\n"
-        f"**❗ System Alerts Channel:** {alerts_ch}\n"
-        f"-# Critical bot alerts are sent here.\n\n"
-        f"**🔔 Default Ping Role:** {ping_role}\n"
-        f"-# Pinged for chapter updates when a tracked manga has no role of its own.\n\n"
-        f"**🛡️ Bot Manager Role:** {manager_role}\n"
-        f"-# Members with this role can use admin commands without Manage Server.\n\n"
-        f"**🪄 Auto-Create Role:** {auto_create}\n"
-        f"-# Automatically create a role when /track new is used without a ping_role.\n\n"
-        f"**🔘 Update Buttons:** {update_buttons_display}\n"
-        f"-# Pick which buttons appear on update notifications.\n\n"
-        f"**💰 Paid Chapter Notifs:** {paid}\n"
-        f"-# Notify subscribers about premium / locked chapters.\n\n"
-        f"**🔞 NSFW Cover Spoilers:** {nsfw_mode_label}\n"
-        f"-# How NSFW/borderline covers are spoilered in this server."
-    )
-    overrides_section = f"**🗨️ Per-Scanlator Channels:**\n{overrides_text}"
+def _channel(channel_id: int | None) -> str:
+    return f"<#{channel_id}>" if channel_id else "Not set"
 
-    accent = discord.Colour.red() if any(w.startswith(emojis.ERROR) for w in warnings) else None
-    container = discord.ui.Container(
-        discord.ui.TextDisplay("## ⚙️  Server Settings"),
-        small_separator(),
-        discord.ui.TextDisplay(safe_truncate(body, LIST_MAX)),
-        small_separator(),
-        discord.ui.TextDisplay(overrides_section),
-        accent_colour=accent,
+
+def _role(role_id: int | None) -> str:
+    return f"<@&{role_id}>" if role_id else "Not set"
+
+
+def _notifications_summary(settings: GuildSettings | DmSettings) -> str:
+    buttons = ", ".join(
+        UPDATE_BUTTON_LABELS[key][0] for key in UPDATE_BUTTON_KEYS if key in settings.update_buttons
     )
-    if warnings:
-        container.add_item(small_separator())
-        container.add_item(
-            discord.ui.TextDisplay(f"**{emojis.WARNING} Warnings**\n" + "\n".join(warnings))
+    return (
+        f"**Paid chapters** • {_enabled(settings.paid_chapter_notifs)}\n"
+        f"**Group chapter releases** • {_enabled(settings.group_chapter_notifications)}\n"
+        f"**Chapter update buttons** • {buttons or 'Off'}\n"
+        f"**NSFW cover spoilers** • {NSFW_MODES[settings.nsfw_spoiler_mode][0]}"
+    )
+
+
+def _closed_view(bot: Any) -> discord.ui.LayoutView:
+    view = BaseLayoutView(timeout=None)
+    view.add_item(
+        discord.ui.Container(
+            discord.ui.TextDisplay("## Settings closed"),
+            small_separator(),
+            footer_section(bot),
         )
-    container.add_item(small_separator())
-    container.add_item(footer_section(bot))
-    return container
-
-
-# Main-menu setting keys.
-_SETTING_NOTIFICATIONS_CHANNEL = "notifications_channel"
-_SETTING_SYSTEM_ALERTS_CHANNEL = "system_alerts_channel"
-_SETTING_DEFAULT_PING_ROLE = "default_ping_role"
-_SETTING_BOT_MANAGER_ROLE = "bot_manager_role"
-_SETTING_AUTO_CREATE_ROLE = "auto_create_role"
-_SETTING_UPDATE_BUTTONS = "update_buttons"
-_SETTING_PAID_CHAPTER_NOTIFS = "paid_chapter_notifs"
-_SETTING_SCANLATOR_CHANNELS = "scanlator_channels"
-_SETTING_NSFW_SPOILER = "nsfw_spoiler_mode"
-
-# NSFW spoiler-mode select options (value -> label/description).
-_NSFW_MODE_OPTIONS: list[tuple[str, str, str]] = [
-    ("always", "Always spoiler", "Hide every NSFW cover behind a spoiler (recommended)."),
-    (
-        "nsfw_channel_aware",
-        "Only outside NSFW channels",
-        "Show unblurred in age-gated NSFW channels.",
-    ),
-    ("never", "Never spoiler", "Always show NSFW covers unblurred."),
-]
-
-_BOOL_SETTINGS = frozenset(
-    {
-        _SETTING_AUTO_CREATE_ROLE,
-        _SETTING_PAID_CHAPTER_NOTIFS,
-    }
-)
-_CHANNEL_SETTINGS = frozenset({_SETTING_NOTIFICATIONS_CHANNEL, _SETTING_SYSTEM_ALERTS_CHANNEL})
-_ROLE_SETTINGS = frozenset({_SETTING_DEFAULT_PING_ROLE, _SETTING_BOT_MANAGER_ROLE})
-
-_MAIN_OPTIONS: list[discord.SelectOption] = [
-    discord.SelectOption(
-        label="Set the updates channel",
-        value=_SETTING_NOTIFICATIONS_CHANNEL,
-        emoji="#️⃣",
-        description="Where chapter update notifications are sent.",
-    ),
-    discord.SelectOption(
-        label="Set Default ping role",
-        value=_SETTING_DEFAULT_PING_ROLE,
-        emoji="🔔",
-        description="Pinged for tracked manga without their own role.",
-    ),
-    discord.SelectOption(
-        label="Auto create role for new tracked manhwa",
-        value=_SETTING_AUTO_CREATE_ROLE,
-        emoji="🪄",
-        description="Auto-create a role for each tracked manga.",
-    ),
-    discord.SelectOption(
-        label="Set the bot manager role",
-        value=_SETTING_BOT_MANAGER_ROLE,
-        emoji="🔧",
-        description="Members with this role can use admin commands.",
-    ),
-    discord.SelectOption(
-        label="Set the system notifications channel",
-        value=_SETTING_SYSTEM_ALERTS_CHANNEL,
-        emoji="❗",
-        description="Where critical bot alerts are sent.",
-    ),
-    discord.SelectOption(
-        label="Buttons shown on chapter updates",
-        value=_SETTING_UPDATE_BUTTONS,
-        emoji="🔘",
-        description="Pick which buttons appear on update notifications.",
-    ),
-    discord.SelectOption(
-        label="Custom Scanlator Channels",
-        value=_SETTING_SCANLATOR_CHANNELS,
-        emoji="🗨️",
-        description="Route specific websites to dedicated channels.",
-    ),
-    discord.SelectOption(
-        label="Notify for Paid Chapter releases",
-        value=_SETTING_PAID_CHAPTER_NOTIFS,
-        emoji="💵",
-        description="Send notifications for paid / locked chapters.",
-    ),
-    discord.SelectOption(
-        label="NSFW cover spoilers",
-        value=_SETTING_NSFW_SPOILER,
-        emoji="🔞",
-        description="How to spoiler NSFW/borderline covers in this server.",
-    ),
-]
+    )
+    return view
 
 
 class SettingsLayoutView(BaseLayoutView):
-    """V2 guild-settings panel."""
+    """Render current guild settings and launch their forms."""
 
     def __init__(
         self,
@@ -291,379 +216,294 @@ class SettingsLayoutView(BaseLayoutView):
         guild_id: int,
         settings: GuildSettings | None,
         scanlator_overrides: list[dict],
+        *,
+        save_lock: asyncio.Lock | None = None,
     ) -> None:
         super().__init__(invoker_id=None, lock=False, timeout=2 * 24 * 60 * 60)
         self._bot = bot
         self._guild_id = guild_id
         self._store = GuildSettingsStore(bot.db)
+        self._save_lock = save_lock if save_lock is not None else asyncio.Lock()
         self._settings = settings
         self._scanlator_overrides = scanlator_overrides
-        self._selected_setting: str | None = None
-        self._delete_mode = False
-        self._dynamic_row: discord.ui.ActionRow | None = None
         self._warnings: list[str] = []
+        self._confirming_delete = False
         self._rebuild()
-
-    # ---- public ---------------------------------------------------------
 
     def set_warnings(self, warnings: list[str]) -> None:
         self._warnings = warnings
         self._rebuild()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not interaction.guild:
+        if interaction.guild_id != self._guild_id:
             return False
         member = resolve_member(interaction)
-        if member is None:
-            return False
         if can_manage_guild(member):
             return True
-        manager_role_id = self._settings.bot_manager_role_id if self._settings else None
-        if manager_role_id and any(r.id == manager_role_id for r in member.roles):
+        if can_edit_settings(member, await self._store.get(self._guild_id)):
             return True
-        await interaction.response.send_message(
-            "You need the **Manage Server** permission (or the bot manager role) to use this.",
-            ephemeral=True,
-        )
+        await interaction.response.send_message(_MANAGE_SETTINGS, ephemeral=True)
         return False
-
-    # ---- rebuild --------------------------------------------------------
 
     def _rebuild(self) -> None:
         self.clear_items()
-        container = _build_settings_container(
-            self._settings, self._scanlator_overrides, self._warnings, bot=self._bot
+        settings = self._settings or _guild_defaults(self._guild_id)
+        accent = discord.Colour.blurple()
+        if self._confirming_delete or any(w.startswith(emojis.ERROR) for w in self._warnings):
+            accent = discord.Colour.red()
+        elif self._warnings:
+            accent = discord.Colour.gold()
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("## ⚙️ Server Settings"),
+            small_separator(),
+            discord.ui.TextDisplay(
+                "### 🛠️ Channels & Roles\n"
+                f"**Chapter updates channel** • {_channel(settings.notifications_channel_id)}\n"
+                f"**System alerts channel** • {_channel(settings.system_alerts_channel_id)}\n"
+                f"**Default ping role** • {_role(settings.default_ping_role_id)}\n"
+                f"**Bot manager role** • {_role(settings.bot_manager_role_id)}\n"
+                f"**Auto-create ping roles** • {_enabled(settings.auto_create_role)}"
+            ),
+            small_separator(),
+            discord.ui.TextDisplay(f"### 🔔 Notifications\n{_notifications_summary(settings)}"),
+            small_separator(),
+            discord.ui.TextDisplay(
+                f"**📡 Scanlator channel overrides** • {len(self._scanlator_overrides)}"
+            ),
+            accent_colour=accent,
         )
-        self.add_item(container)
-
-        # Row: main select
-        main_row = discord.ui.ActionRow()
-        main_select = discord.ui.Select(
-            placeholder="Select the option to edit.",
-            options=_MAIN_OPTIONS,
-            min_values=1,
-            max_values=1,
-        )
-        main_select.callback = self._on_main_select  # type: ignore[assignment]
-        main_row.add_item(main_select)
-        self.add_item(main_row)
-        self._main_select = main_select
-
-        # Row: dynamic component (placeholder None until a setting is picked)
-        if self._dynamic_row is not None:
-            self.add_item(self._dynamic_row)
-
-        # Final row: Save / Cancel / Delete Mode / Delete Config
-        action_row = discord.ui.ActionRow()
-        save_btn = discord.ui.Button(label="Save", style=discord.ButtonStyle.blurple, emoji="💾")
-        save_btn.callback = self._on_save  # type: ignore[assignment]
-        action_row.add_item(save_btn)
-
-        cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.grey)
-        cancel_btn.callback = self._on_cancel  # type: ignore[assignment]
-        action_row.add_item(cancel_btn)
-
-        delete_mode_btn = discord.ui.Button(
-            label=f"Delete Mode: {'On' if self._delete_mode else 'Off'}",
-            emoji=emojis.WARNING,
-            style=discord.ButtonStyle.red if self._delete_mode else discord.ButtonStyle.green,
-        )
-        delete_mode_btn.callback = self._on_delete_mode  # type: ignore[assignment]
-        action_row.add_item(delete_mode_btn)
-
-        delete_btn = discord.ui.Button(
-            label="Delete config", emoji="🗑️", style=discord.ButtonStyle.red
-        )
-        delete_btn.callback = self._on_delete_config  # type: ignore[assignment]
-        action_row.add_item(delete_btn)
+        if self._warnings:
+            container.add_item(small_separator())
+            container.add_item(
+                discord.ui.TextDisplay(
+                    f"**{emojis.WARNING} Warnings**\n" + "\n".join(self._warnings)
+                )
+            )
         container.add_item(small_separator())
-        container.add_item(action_row)
+        if self._confirming_delete:
+            container.add_item(
+                discord.ui.TextDisplay(
+                    "**Delete server config?**\nThis resets server settings and removes scanlator channel overrides."
+                )
+            )
+            container.add_item(
+                discord.ui.ActionRow(
+                    _settings_button(
+                        "Delete Config",
+                        self._delete_config,
+                        emoji="🗑️",
+                        style=discord.ButtonStyle.danger,
+                    ),
+                    _settings_button("Cancel", self._cancel_delete, emoji="↩️"),
+                )
+            )
+        else:
+            container.add_item(
+                discord.ui.ActionRow(
+                    _settings_button(
+                        "Channels & Roles",
+                        self._open_channels_roles,
+                        emoji="🛠️",
+                        style=discord.ButtonStyle.primary,
+                    ),
+                    _settings_button(
+                        "Notifications",
+                        self._open_notifications,
+                        emoji="🔔",
+                        style=discord.ButtonStyle.primary,
+                    ),
+                    _settings_button(
+                        "Scanlator Channels", self._open_scanlator_channels, emoji="📡"
+                    ),
+                )
+            )
+            container.add_item(
+                discord.ui.ActionRow(
+                    _settings_button("Close", self._close, emoji="✖️"),
+                    _settings_button(
+                        "Delete Config",
+                        self._confirm_delete,
+                        emoji="🗑️",
+                        style=discord.ButtonStyle.danger,
+                    ),
+                )
+            )
+        container.add_item(footer_section(self._bot))
+        self.add_item(container)
 
     async def _refresh(self, interaction: discord.Interaction) -> None:
         if not interaction.response.is_done():
             await interaction.response.defer()
-        self._settings = await self._store.get(self._guild_id)
-        self._scanlator_overrides = await self._store.list_scanlator_channels(self._guild_id)
-        guild = interaction.guild
-        me = guild.me if guild else None
-        self._warnings = collect_warnings(self._settings, guild, me) if guild and me else []
-        self._rebuild()
+        await self._load_and_rebuild(interaction.guild)
         await interaction.edit_original_response(view=self)
 
-    # ---- main-select callback ------------------------------------------
-
-    def _set_dynamic(self, item: discord.ui.Item[Any] | None) -> None:
-        if item is None:
-            self._dynamic_row = None
-            return
-        row = discord.ui.ActionRow()
-        row.add_item(item)
-        self._dynamic_row = row
-
-    def _build_update_buttons_select(self, current: frozenset[str]) -> discord.ui.Select:
-        select = discord.ui.Select(
-            placeholder="Pick buttons to show on update notifications (or none)...",
-            min_values=0,
-            max_values=len(UPDATE_BUTTON_KEYS),
-            options=[
-                discord.SelectOption(
-                    label=UPDATE_BUTTON_LABELS[k][0],
-                    value=k,
-                    emoji=UPDATE_BUTTON_LABELS[k][1],
-                    description=UPDATE_BUTTON_LABELS[k][2],
-                    default=(k in current),
-                )
-                for k in UPDATE_BUTTON_KEYS
-            ],
-        )
-        select.callback = self._on_buttons_picked  # type: ignore[assignment]
-        return select
-
-    async def _on_main_select(self, interaction: discord.Interaction) -> None:
-        value = self._main_select.values[0]
-        self._selected_setting = value
-
-        if value in _CHANNEL_SETTINGS:
-            placeholder = (
-                "📢 Pick the notifications channel…"
-                if value == _SETTING_NOTIFICATIONS_CHANNEL
-                else "❗ Pick the system alerts channel…"
-            )
-            ch_select = discord.ui.ChannelSelect(
-                placeholder=placeholder,
-                channel_types=[discord.ChannelType.text],
-            )
-            ch_select.callback = self._on_channel_picked  # type: ignore[assignment]
-            self._set_dynamic(ch_select)
-        elif value in _ROLE_SETTINGS:
-            placeholder = (
-                "🔔 Pick the default ping role…"
-                if value == _SETTING_DEFAULT_PING_ROLE
-                else "🛡️ Pick the bot manager role…"
-            )
-            role_select = discord.ui.RoleSelect(placeholder=placeholder)
-            role_select.callback = self._on_role_picked  # type: ignore[assignment]
-            self._set_dynamic(role_select)
-        elif value in _BOOL_SETTINGS:
-            current = self._read_bool(value)
-            bool_select = discord.ui.Select(
-                placeholder="Choose: enable or disable",
-                options=[
-                    discord.SelectOption(
-                        label="Enabled", value="1", emoji=emojis.CHECK, default=current
-                    ),
-                    discord.SelectOption(
-                        label="Disabled", value="0", emoji=emojis.ERROR, default=not current
-                    ),
-                ],
-                min_values=1,
-                max_values=1,
-            )
-            bool_select.callback = self._on_bool_picked  # type: ignore[assignment]
-            self._set_dynamic(bool_select)
-        elif value == _SETTING_NSFW_SPOILER:
-            current_mode = (
-                self._settings.nsfw_spoiler_mode if self._settings is not None else "always"
-            )
-            mode_select = discord.ui.Select(
-                placeholder="Choose how NSFW covers are spoilered…",
-                options=[
-                    discord.SelectOption(
-                        label=label, value=val, description=desc, default=(val == current_mode)
-                    )
-                    for val, label, desc in _NSFW_MODE_OPTIONS
-                ],
-                min_values=1,
-                max_values=1,
-            )
-            mode_select.callback = self._on_nsfw_mode_picked  # type: ignore[assignment]
-            self._set_dynamic(mode_select)
-        elif value == _SETTING_UPDATE_BUTTONS:
-            current = (
-                self._settings.update_buttons if self._settings else frozenset(UPDATE_BUTTON_KEYS)
-            )
-            self._set_dynamic(self._build_update_buttons_select(current))
-        elif value == _SETTING_SCANLATOR_CHANNELS:
-            await self._open_scanlator_channels(interaction)
-            return
-        else:
-            self._set_dynamic(None)
-
-        guild = interaction.guild
+    async def _load_and_rebuild(self, guild: discord.Guild | None) -> None:
+        self._settings = await self._store.get(self._guild_id)
+        self._scanlator_overrides = await self._store.list_scanlator_channels(self._guild_id)
         me = guild.me if guild else None
         self._warnings = collect_warnings(self._settings, guild, me) if guild and me else []
         self._rebuild()
-        await interaction.response.edit_message(view=self)
 
-    def _read_bool(self, setting: str) -> bool:
-        if self._settings is None:
-            return False
-        if setting == _SETTING_AUTO_CREATE_ROLE:
-            return self._settings.auto_create_role
-        if setting == _SETTING_PAID_CHAPTER_NOTIFS:
-            return self._settings.paid_chapter_notifs
-        return False
-
-    # ---- dynamic picker callbacks --------------------------------------
-
-    def _current_dynamic_item(self) -> discord.ui.Item[Any] | None:
-        if self._dynamic_row is None:
-            return None
-        children = list(self._dynamic_row.children)
-        return children[0] if children else None
-
-    async def _on_channel_picked(self, interaction: discord.Interaction) -> None:
-        item = self._current_dynamic_item()
-        if not isinstance(item, discord.ui.ChannelSelect):
-            await interaction.response.defer()
-            return
-        channel = item.values[0]
-        if self._selected_setting == _SETTING_NOTIFICATIONS_CHANNEL:
-            await self._store.set_notifications_channel(self._guild_id, channel.id)
-        elif self._selected_setting == _SETTING_SYSTEM_ALERTS_CHANNEL:
-            await self._store.set_system_alerts_channel(self._guild_id, channel.id)
-        await self._refresh(interaction)
-
-    async def _on_role_picked(self, interaction: discord.Interaction) -> None:
-        item = self._current_dynamic_item()
-        if not isinstance(item, discord.ui.RoleSelect):
-            await interaction.response.defer()
-            return
-        role = item.values[0]
+    async def _open_channels_roles(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
-        me = guild.me if guild else None
-        if me is not None:
-            if role.managed:
-                await interaction.response.send_message(
-                    f"{emojis.ERROR} `{role.name}` is bot-managed and can't be assigned by this bot.",
+        if guild is None:
+            return
+        await interaction.response.send_modal(
+            ChannelsRolesForm(
+                interaction.user.id,
+                self._settings or _guild_defaults(self._guild_id),
+                guild,
+                partial(self._save_settings, had_settings=self._settings is not None),
+            )
+        )
+
+    async def _open_notifications(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            NotificationSettingsForm(
+                interaction.user.id,
+                self._settings or _guild_defaults(self._guild_id),
+                partial(self._save_settings, had_settings=self._settings is not None),
+            )
+        )
+
+    async def _save_settings(
+        self, interaction: discord.Interaction, changes: dict[str, Any], *, had_settings: bool
+    ) -> None:
+        await interaction.response.defer()
+        async with self._save_lock:
+            current = await self._store.get(self._guild_id)
+            if interaction.guild_id != self._guild_id or not can_edit_settings(
+                resolve_member(interaction), current
+            ):
+                await interaction.followup.send(_MANAGE_SETTINGS, ephemeral=True)
+                return
+            saved = not had_settings or current is not None
+            if changes:
+                saved = await self._store.patch(
+                    self._guild_id, changes, allow_create=not had_settings and current is None
+                )
+            if not saved:
+                await interaction.followup.send(
+                    "The server config was deleted. Reopen /settings to start again.",
                     ephemeral=True,
                 )
                 return
-            if role >= me.top_role:
-                await interaction.response.send_message(
-                    f"{emojis.ERROR} `{role.name}` is higher than the bot's top role; "
-                    "pick a lower role.",
-                    ephemeral=True,
-                )
-                return
-        if self._selected_setting == _SETTING_DEFAULT_PING_ROLE:
-            await self._store.set_default_ping_role(self._guild_id, role.id)
-        elif self._selected_setting == _SETTING_BOT_MANAGER_ROLE:
-            await self._store.set_bot_manager_role(self._guild_id, role.id)
-        await self._refresh(interaction)
-
-    async def _on_bool_picked(self, interaction: discord.Interaction) -> None:
-        item = self._current_dynamic_item()
-        if not isinstance(item, discord.ui.Select):
-            await interaction.response.defer()
-            return
-        enabled = item.values[0] == "1"
-        if self._selected_setting == _SETTING_AUTO_CREATE_ROLE:
-            await self._store.set_auto_create_role(self._guild_id, enabled)
-        elif self._selected_setting == _SETTING_PAID_CHAPTER_NOTIFS:
-            await self._store.set_paid_chapter_notifs(self._guild_id, enabled)
-        await self._refresh(interaction)
-
-    async def _on_buttons_picked(self, interaction: discord.Interaction) -> None:
-        item = self._current_dynamic_item()
-        if not isinstance(item, discord.ui.Select):
-            await interaction.response.defer()
-            return
-        chosen = [v for v in item.values if v in UPDATE_BUTTON_KEYS]
-        await self._store.set_update_buttons(self._guild_id, chosen)
-        await self._refresh(interaction)
-
-    async def _on_nsfw_mode_picked(self, interaction: discord.Interaction) -> None:
-        item = self._current_dynamic_item()
-        if not isinstance(item, discord.ui.Select):
-            await interaction.response.defer()
-            return
-        await self._store.set_nsfw_spoiler_mode(self._guild_id, item.values[0])
-        await self._refresh(interaction)
+            await self._load_and_rebuild(interaction.guild)
+            await interaction.edit_original_response(view=self)
 
     async def _open_scanlator_channels(self, interaction: discord.Interaction) -> None:
+        can_edit = can_manage_guild(resolve_member(interaction))
+        await interaction.response.defer()
         overrides = await self._store.list_scanlator_channels(self._guild_id)
-        view = ScanlatorChannelsLayoutView(self._bot, self._guild_id, overrides, parent=self)
-        await interaction.response.edit_message(view=view)
-
-    async def _on_save(self, interaction: discord.Interaction) -> None:
-        # Switch to a small success view inline.
-        from .error import build_success_view
-
-        await interaction.response.edit_message(
-            view=build_success_view(
-                title="Settings saved",
-                description="Your settings have been saved.",
-                bot=self._bot,
-            )
+        view = ScanlatorChannelsLayoutView(
+            self._bot, self._guild_id, overrides, parent=self, can_edit=can_edit
         )
+        await interaction.edit_original_response(view=view)
 
-    async def _on_cancel(self, interaction: discord.Interaction) -> None:
-        from .tracking import build_simple_status_view
+    async def _close(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(view=_closed_view(self._bot))
 
-        await interaction.response.edit_message(
-            view=build_simple_status_view(
-                title=f"{emojis.ERROR}  Operation cancelled",
-                description="No changes were made.",
-                accent=discord.Colour.red(),
-                bot=self._bot,
-            )
-        )
-
-    async def _on_delete_mode(self, interaction: discord.Interaction) -> None:
-        self._delete_mode = not self._delete_mode
-        guild = interaction.guild
-        me = guild.me if guild else None
-        self._warnings = collect_warnings(self._settings, guild, me) if guild and me else []
+    async def _confirm_delete(self, interaction: discord.Interaction) -> None:
+        self._confirming_delete = True
         self._rebuild()
         await interaction.response.edit_message(view=self)
 
-    async def _on_delete_config(self, interaction: discord.Interaction) -> None:
-        if not self._delete_mode:
-            await interaction.response.send_message(
-                "Turn on **Delete Mode** before deleting the config.", ephemeral=True
-            )
+    async def _cancel_delete(self, interaction: discord.Interaction) -> None:
+        self._confirming_delete = False
+        await self._refresh(interaction)
+
+    async def _delete_config(self, interaction: discord.Interaction) -> None:
+        if not self._confirming_delete:
+            await interaction.response.defer()
             return
+        await interaction.response.defer()
+        async with self._save_lock:
+            current = await self._store.get(self._guild_id)
+            if not self._confirming_delete:
+                return
+            if not can_edit_settings(resolve_member(interaction), current):
+                await interaction.followup.send(_MANAGE_SETTINGS, ephemeral=True)
+                return
+            # The scanlator rows are removed by the guild settings foreign key.
+            await self._bot.db.execute(
+                "DELETE FROM guild_settings WHERE guild_id = ?", (self._guild_id,)
+            )
+            self._confirming_delete = False
+            await interaction.edit_original_response(
+                view=build_success_view(
+                    title="Config deleted",
+                    description="The server config has been deleted.",
+                    bot=self._bot,
+                )
+            )
 
-        pool = getattr(self._store, "_pool", None)
-        if pool is not None:
-            await pool.execute(
-                "DELETE FROM guild_scanlator_channels WHERE guild_id = ?",
-                (self._guild_id,),
-            )
-            await pool.execute(
-                "DELETE FROM guild_settings WHERE guild_id = ?",
-                (self._guild_id,),
-            )
-        from .error import build_success_view
 
-        await interaction.response.edit_message(
-            view=build_success_view(
-                title="Config deleted",
-                description="The server config has been deleted.",
-                bot=self._bot,
-            )
+def _website_token(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _website_name_letters(value: str) -> str:
+    return "".join(character for character in value if character.isalnum())
+
+
+def _website_host(value: str) -> str | None:
+    if not value or any(character.isspace() for character in value):
+        return None
+    try:
+        url = urlsplit(value if "://" in value else f"//{value}")
+        if url.scheme not in ("", "http", "https") or url.username is not None:
+            return None
+        host = (url.hostname or "").rstrip(".").removeprefix("www.").casefold()
+    except ValueError:
+        return None
+    return host or None
+
+
+def _match_website(website: str, catalog: list[dict]) -> str:
+    names: dict[str, set[str]] = defaultdict(set)
+    hosts: dict[str, set[str]] = defaultdict(set)
+    for item in catalog:
+        key = str(item.get("key") or item.get("website_key") or "").strip()
+        if not key:
+            continue
+        names[_website_token(key)].add(key)
+        for field in ("name", "display_name"):
+            name = _website_token(str(item.get(field) or ""))
+            if name:
+                names[name].add(key)
+        for field in ("base_url", "domain", "hostname", "format_url"):
+            host = _website_host(str(item.get(field) or "").strip())
+            if host:
+                hosts[host].add(key)
+
+    token = _website_token(website)
+    host = _website_host(website) or token
+    matches = names.get(token, set()) | hosts.get(host, set())
+    if not matches and (spelling := _website_name_letters(token)):
+        matches = {
+            key
+            for name, keys in names.items()
+            if _website_name_letters(name) == spelling
+            for key in keys
+        }
+    if len(matches) == 1:
+        return next(iter(matches))
+    if matches:
+        choices = ", ".join(sorted(matches)[:5])
+        raise ValueError(
+            f"That matches multiple websites ({choices}). Enter a unique website key or domain."
         )
 
-
-# ---------------------------------------------------------------------------
-# Scanlator channel overrides sub-view
-# ---------------------------------------------------------------------------
-
-
-class _RemoveButton(discord.ui.Button):
-    def __init__(self, parent: ScanlatorChannelsLayoutView, website_key: str) -> None:
-        super().__init__(label=f"✕ {website_key}", style=discord.ButtonStyle.danger)
-        self._layout_view = parent
-        self._website_key = website_key
-
-    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
-        view = self._layout_view
-        await view._store.clear_scanlator_channel(view._guild_id, self._website_key)
-        overrides = await view._store.list_scanlator_channels(view._guild_id)
-        view._overrides = overrides
-        view._rebuild()
-        await interaction.response.edit_message(view=view)
+    near_matches = get_close_matches(host, names.keys() | hosts.keys(), n=5, cutoff=0.65)
+    suggestions = sorted(
+        {key for match in near_matches for key in names.get(match, set()) | hosts.get(match, set())}
+    )[:3]
+    if suggestions:
+        choices = ", ".join(suggestions)
+        raise ValueError(f"That website isn't supported. Did you mean {choices}?")
+    raise ValueError(
+        "That website isn't supported. Use /supported_websites to find its name or key."
+    )
 
 
 class ScanlatorChannelsLayoutView(BaseLayoutView):
@@ -674,430 +514,221 @@ class ScanlatorChannelsLayoutView(BaseLayoutView):
         overrides: list[dict],
         *,
         parent: SettingsLayoutView,
+        can_edit: bool = True,
     ) -> None:
         super().__init__(invoker_id=None, lock=False, timeout=2 * 24 * 60 * 60)
         self._bot = bot
         self._guild_id = guild_id
         self._overrides = overrides
         self._parent = parent
+        self._can_edit = can_edit
+        self._config_exists = parent._settings is not None or bool(overrides)
         self._store = GuildSettingsStore(bot.db)
         self._rebuild()
-
-    def _container(self) -> discord.ui.Container:
-        if not self._overrides:
-            desc = "*No per-scanlator overrides set.*\nUse **+ Add Override** to add one."
-        else:
-            lines = [f"• **{r['website_key']}** → <#{r['channel_id']}>" for r in self._overrides]
-            desc = "\n".join(lines)
-        return discord.ui.Container(
-            discord.ui.TextDisplay("## 🗨️  Per-Scanlator Channel Overrides"),
-            small_separator(),
-            discord.ui.TextDisplay(safe_truncate(desc, LIST_MAX)),
-            small_separator(),
-            footer_section(self._bot),
-        )
 
     def _rebuild(self) -> None:
         self.clear_items()
-        container = self._container()
-        # Up to 20 remove buttons across 4 rows of 5.
-        if self._overrides:
-            for chunk_start in range(0, min(20, len(self._overrides)), 5):
-                row = discord.ui.ActionRow()
-                for r in self._overrides[chunk_start : chunk_start + 5]:
-                    row.add_item(_RemoveButton(self, r["website_key"]))
-                container.add_item(small_separator())
-                container.add_item(row)
-
-        action_row = discord.ui.ActionRow()
-        add_btn = discord.ui.Button(
-            label="Add Override", emoji="➕", style=discord.ButtonStyle.success
+        keys = sorted(self._overrides, key=lambda row: row["website_key"].casefold())
+        routes = "\n".join(
+            f"• **{row['website_key']}** → {_channel(row['channel_id'])}" for row in keys
         )
-        add_btn.callback = self._on_add_override  # type: ignore[assignment]
-        action_row.add_item(add_btn)
-
-        back_btn = discord.ui.Button(label="Back", emoji="↩️", style=discord.ButtonStyle.secondary)
-        back_btn.callback = self._on_back  # type: ignore[assignment]
-        action_row.add_item(back_btn)
-        container.add_item(small_separator())
-        container.add_item(action_row)
-        self.add_item(container)
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not interaction.guild:
-            return False
-        if can_manage_guild(resolve_member(interaction)):
-            return True
-        await interaction.response.send_message(
-            "You need the **Manage Server** permission to use this.", ephemeral=True
-        )
-        return False
-
-    async def _on_add_override(self, interaction: discord.Interaction) -> None:
-        bot = self._bot
-        ttl = bot.config.supported_websites_cache.ttl_seconds
-
-        async def _loader() -> list[str]:
-            data = await bot.crawler.request("supported_websites")
-            return [
-                w.get("key") or w.get("website_key")
-                for w in data.get("websites", [])
-                if w.get("key") or w.get("website_key")
-            ]
-
-        try:
-            keys: list[str] = await bot.websites_cache.get_or_set("websites", _loader, ttl)
-        except Exception:
-            _log.exception("Failed to load website keys for scanlator override")
-            keys = []
-
-        if not keys:
-            await interaction.response.send_message(
-                "Could not load website list from crawler. Try again later.", ephemeral=True
-            )
-            return
-
-        view = ScanlatorAddLayoutView(bot, self._guild_id, keys, parent=self)
-        await interaction.response.edit_message(view=view)
-
-    async def _on_back(self, interaction: discord.Interaction) -> None:
-        parent = self._parent
-        parent._scanlator_overrides = self._overrides
-        guild = interaction.guild
-        me = guild.me if guild else None
-        parent._warnings = collect_warnings(parent._settings, guild, me) if guild and me else []
-        parent._rebuild()
-        await interaction.response.edit_message(view=parent)
-
-
-class ScanlatorAddLayoutView(BaseLayoutView):
-    """Transient: pick website + channel, then Save."""
-
-    def __init__(
-        self,
-        bot: Any,
-        guild_id: int,
-        website_keys: list[str],
-        *,
-        parent: ScanlatorChannelsLayoutView,
-    ) -> None:
-        super().__init__(invoker_id=None, lock=False, timeout=300)
-        self._bot = bot
-        self._guild_id = guild_id
-        self._parent = parent
-        self._store = GuildSettingsStore(bot.db)
-        self._website_keys = sorted(dict.fromkeys(website_keys), key=str.casefold)
-        self._page = 0
-        self._selected_key: str | None = None
-        self._selected_channel_id: int | None = None
-        self._rebuild()
-
-    @property
-    def _page_count(self) -> int:
-        return max(
-            1,
-            (len(self._website_keys) + _SCANLATOR_WEBSITE_PAGE_SIZE - 1)
-            // _SCANLATOR_WEBSITE_PAGE_SIZE,
-        )
-
-    def _page_keys(self) -> list[str]:
-        start = self._page * _SCANLATOR_WEBSITE_PAGE_SIZE
-        return self._website_keys[start : start + _SCANLATOR_WEBSITE_PAGE_SIZE]
-
-    def _status_container(self) -> discord.ui.Container:
-        key_text = f"**{self._selected_key}**" if self._selected_key else "*not selected*"
-        ch_text = (
-            f"<#{self._selected_channel_id}>" if self._selected_channel_id else "*not selected*"
-        )
-        return discord.ui.Container(
-            discord.ui.TextDisplay("## ➕  Add Per-Scanlator Override"),
+        container = discord.ui.Container(
+            discord.ui.TextDisplay("## 📡 Scanlator Channels"),
             small_separator(),
             discord.ui.TextDisplay(
-                f"**Website:** {key_text}\n**Channel:** {ch_text}\n\n"
-                "Select both, then click **Save**."
+                safe_truncate(routes, LIST_MAX) or "No scanlator channel overrides are configured."
             ),
-            small_separator(),
-            footer_section(self._bot),
+            accent_colour=discord.Colour.teal(),
         )
-
-    def _rebuild(self) -> None:
-        self.clear_items()
-        self._page = min(self._page, self._page_count - 1)
-        container = self._status_container()
-        self.add_item(container)
-
-        key_options = [
-            discord.SelectOption(label=k, value=k, default=(k == self._selected_key))
-            for k in self._page_keys()
-        ]
-        key_row = discord.ui.ActionRow()
-        key_select = discord.ui.Select(
-            placeholder=(
-                f"Select a website / scanlator… (Page {self._page + 1}/{self._page_count})"
-            ),
-            options=key_options,
-        )
-        key_select.callback = self._on_key_selected  # type: ignore[assignment]
-        key_row.add_item(key_select)
-        self.add_item(key_row)
-        self._key_select = key_select
-
-        if self._page_count > 1:
-            nav_row = discord.ui.ActionRow()
-            previous_btn = discord.ui.Button(
-                label="Previous",
-                style=discord.ButtonStyle.secondary,
-                disabled=self._page == 0,
-            )
-            previous_btn.callback = self._on_previous_page  # type: ignore[assignment]
-            nav_row.add_item(previous_btn)
-            nav_row.add_item(
-                discord.ui.Button(
-                    label=f"Page {self._page + 1}/{self._page_count}",
-                    style=discord.ButtonStyle.secondary,
-                    disabled=True,
+        if not self._can_edit:
+            container.add_item(
+                discord.ui.TextDisplay(
+                    "-# Editing overrides requires the Manage Server permission."
                 )
             )
-            next_btn = discord.ui.Button(
-                label="Next",
-                style=discord.ButtonStyle.secondary,
-                disabled=self._page >= self._page_count - 1,
-            )
-            next_btn.callback = self._on_next_page  # type: ignore[assignment]
-            nav_row.add_item(next_btn)
-            container.add_item(small_separator())
-            container.add_item(nav_row)
-
-        ch_row = discord.ui.ActionRow()
-        ch_select = discord.ui.ChannelSelect(
-            placeholder="Select a channel…",
-            channel_types=[discord.ChannelType.text],
-            default_values=(
-                [discord.Object(id=self._selected_channel_id)] if self._selected_channel_id else []
-            ),
-        )
-        ch_select.callback = self._on_channel_selected  # type: ignore[assignment]
-        ch_row.add_item(ch_select)
-        self.add_item(ch_row)
-        self._ch_select = ch_select
-
-        action_row = discord.ui.ActionRow()
-        save_btn = discord.ui.Button(label="Save", style=discord.ButtonStyle.success, emoji="💾")
-        save_btn.callback = self._on_save  # type: ignore[assignment]
-        action_row.add_item(save_btn)
-        cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
-        cancel_btn.callback = self._on_cancel  # type: ignore[assignment]
-        action_row.add_item(cancel_btn)
         container.add_item(small_separator())
-        container.add_item(action_row)
+        row = discord.ui.ActionRow()
+        if self._can_edit:
+            row.add_item(
+                _settings_button(
+                    "Set Override",
+                    self._open_set_form,
+                    emoji="➕",
+                    style=discord.ButtonStyle.primary,
+                )
+            )
+            if self._overrides:
+                row.add_item(
+                    _settings_button(
+                        "Remove Override",
+                        self._open_remove_form,
+                        emoji="🗑️",
+                        style=discord.ButtonStyle.danger,
+                    )
+                )
+        row.add_item(_settings_button("Back", self._on_back, emoji="↩️"))
+        container.add_item(row)
+        container.add_item(footer_section(self._bot))
+        self.add_item(container)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if not interaction.guild:
+        if not self._can_edit:
+            return await self._parent.interaction_check(interaction)
+        if interaction.guild_id != self._guild_id:
             return False
         if can_manage_guild(resolve_member(interaction)):
             return True
-        await interaction.response.send_message(
-            "You need the **Manage Server** permission to use this.", ephemeral=True
-        )
+        await interaction.response.send_message(_MANAGE_OVERRIDES, ephemeral=True)
         return False
 
-    async def _on_key_selected(self, interaction: discord.Interaction) -> None:
-        self._selected_key = self._key_select.values[0]
-        self._rebuild()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_previous_page(self, interaction: discord.Interaction) -> None:
-        if self._page > 0:
-            self._page -= 1
-        self._rebuild()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_next_page(self, interaction: discord.Interaction) -> None:
-        if self._page < self._page_count - 1:
-            self._page += 1
-        self._rebuild()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_channel_selected(self, interaction: discord.Interaction) -> None:
-        self._selected_channel_id = self._ch_select.values[0].id
-        self._rebuild()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_save(self, interaction: discord.Interaction) -> None:
-        if not self._selected_key or not self._selected_channel_id:
-            await interaction.response.send_message(
-                "Please select both a website and a channel before saving.", ephemeral=True
-            )
-            return
-        await self._store.set_scanlator_channel(
-            self._guild_id, self._selected_key, self._selected_channel_id
+    async def _open_set_form(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            ScanlatorOverrideForm(interaction.user.id, self._apply_override)
         )
-        overrides = await self._store.list_scanlator_channels(self._guild_id)
-        self._parent._overrides = overrides
-        self._parent._rebuild()
-        await interaction.response.edit_message(view=self._parent)
 
-    async def _on_cancel(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(view=self._parent)
+    async def _open_remove_form(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            ScanlatorOverrideForm(interaction.user.id, self._apply_override, remove=True)
+        )
 
+    async def _website_catalog(self) -> list[dict]:
+        async def load() -> list[dict]:
+            data = await self._bot.crawler.request("supported_websites")
+            return data.get("websites") or []
 
-# ---------------------------------------------------------------------------
-# DM settings
-# ---------------------------------------------------------------------------
+        ttl = self._bot.config.supported_websites_cache.ttl_seconds
+        return await self._bot.websites_cache.get_or_set("websites_full", load, ttl)
+
+    async def _apply_override(
+        self, interaction: discord.Interaction, website: str, channel_id: int | None
+    ) -> None:
+        await interaction.response.defer()
+        if (
+            not self._can_edit
+            or interaction.guild_id != self._guild_id
+            or not can_manage_guild(resolve_member(interaction))
+        ):
+            await interaction.followup.send(_MANAGE_OVERRIDES, ephemeral=True)
+            return
+
+        key = None
+        if channel_id is not None:
+            try:
+                catalog = await self._website_catalog()
+            except Exception:
+                _log.exception("Failed to load supported websites for a scanlator override")
+                catalog = []
+            if not catalog:
+                await interaction.followup.send(
+                    "Could not load supported websites. Try again later.", ephemeral=True
+                )
+                return
+            try:
+                key = _match_website(website, catalog)
+            except ValueError as exc:
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
+
+        async with self._parent._save_lock:
+            if channel_id is None:
+                overrides = await self._store.list_scanlator_channels(self._guild_id)
+                matches = [
+                    row["website_key"]
+                    for row in overrides
+                    if _website_token(row["website_key"]) == _website_token(website)
+                ]
+                if len(matches) != 1:
+                    if website in matches:
+                        matches = [website]
+                    else:
+                        await interaction.followup.send(
+                            "Use an exact website key from Scanlator Channels to remove its override.",
+                            ephemeral=True,
+                        )
+                        return
+                await self._store.clear_scanlator_channel(self._guild_id, matches[0])
+            elif key is not None:
+                if self._config_exists and await self._store.get(self._guild_id) is None:
+                    await interaction.followup.send(
+                        "The server config was deleted. Reopen /settings to start again.",
+                        ephemeral=True,
+                    )
+                    return
+                await self._store.set_scanlator_channel(self._guild_id, key, channel_id)
+                self._config_exists = True
+            self._overrides = await self._store.list_scanlator_channels(self._guild_id)
+            self._rebuild()
+            await interaction.edit_original_response(view=self)
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        await self._parent._refresh(interaction)
 
 
 class DmSettingsLayoutView(BaseLayoutView):
-    def __init__(self, bot: Any, user_id: int) -> None:
+    def __init__(self, bot: Any, user_id: int, *, save_lock: asyncio.Lock | None = None) -> None:
         super().__init__(invoker_id=user_id, timeout=2 * 24 * 60 * 60)
         self._bot = bot
         self._user_id = user_id
         self._store = DmSettingsStore(bot.db)
-        self._notifications_enabled = True
-        self._paid_chapter_notifs = True
-        self._update_buttons: frozenset[str] = frozenset(UPDATE_BUTTON_KEYS)
-        self._nsfw_spoiler_mode = "always"
+        self._save_lock = save_lock if save_lock is not None else asyncio.Lock()
+        self._settings = _dm_defaults(user_id)
 
     async def initialize(self) -> None:
-        record = await self._store.get(self._user_id)
-        if record is not None:
-            self._notifications_enabled = record.notifications_enabled
-            self._paid_chapter_notifs = record.paid_chapter_notifs
-            self._update_buttons = record.update_buttons
-            self._nsfw_spoiler_mode = record.nsfw_spoiler_mode
+        self._settings = await self._store.get(self._user_id) or _dm_defaults(self._user_id)
         self._rebuild()
-
-    def _container(self) -> discord.ui.Container:
-        if not self._update_buttons:
-            update_buttons_display = "Disabled"
-        else:
-            update_buttons_display = ", ".join(
-                UPDATE_BUTTON_LABELS[k][0] for k in UPDATE_BUTTON_KEYS if k in self._update_buttons
-            )
-        body = (
-            f"**🔔 DM Notifications:** {_bool_emoji(self._notifications_enabled)}\n"
-            "-# Receive personal chapter update DMs from the bot.\n\n"
-            f"**🔘 Update Buttons:** {update_buttons_display}\n"
-            "-# Pick which buttons appear on chapter updates in DMs.\n\n"
-            f"**💰 Paid Chapter Notifs:** {_bool_emoji(self._paid_chapter_notifs)}\n"
-            "-# Notify me about premium / locked chapters.\n\n"
-            f"**🔞 NSFW Cover Spoilers:** "
-            f"{next((lbl for v, lbl, _ in _NSFW_MODE_OPTIONS if v == self._nsfw_spoiler_mode), 'Always spoiler')}\n"
-            "-# How NSFW/borderline covers are spoilered in your DMs."
-        )
-        return discord.ui.Container(
-            discord.ui.TextDisplay("## ⚙️  DM Settings"),
-            small_separator(),
-            discord.ui.TextDisplay(body),
-            small_separator(),
-            footer_section(self._bot),
-        )
 
     def _rebuild(self) -> None:
         self.clear_items()
-        container = self._container()
-
-        toggles_row = discord.ui.ActionRow()
-        notifs_btn = discord.ui.Button(
-            label=f"🔔 DM Notifications: {_bool_emoji(self._notifications_enabled)}",
-            style=discord.ButtonStyle.secondary,
+        self.add_item(
+            discord.ui.Container(
+                discord.ui.TextDisplay("## 💬 DM Settings"),
+                small_separator(),
+                discord.ui.TextDisplay(
+                    f"**DM notifications** • {_enabled(self._settings.notifications_enabled)}\n"
+                    f"{_notifications_summary(self._settings)}"
+                ),
+                small_separator(),
+                discord.ui.ActionRow(
+                    _settings_button(
+                        "Edit DM Settings",
+                        self._open_form,
+                        emoji="✏️",
+                        style=discord.ButtonStyle.primary,
+                    ),
+                    _settings_button("Close", self._close, emoji="✖️"),
+                ),
+                footer_section(self._bot),
+                accent_colour=discord.Colour.purple(),
+            )
         )
-        notifs_btn.callback = self._toggle_notifs  # type: ignore[assignment]
-        toggles_row.add_item(notifs_btn)
 
-        paid_btn = discord.ui.Button(
-            label=f"💰 Paid Chapters: {_bool_emoji(self._paid_chapter_notifs)}",
-            style=discord.ButtonStyle.secondary,
+    async def _open_form(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_modal(
+            NotificationSettingsForm(interaction.user.id, self._settings, self._save_settings)
         )
-        paid_btn.callback = self._toggle_paid  # type: ignore[assignment]
-        toggles_row.add_item(paid_btn)
-        container.add_item(small_separator())
-        container.add_item(toggles_row)
 
-        buttons_row = discord.ui.ActionRow()
-        select = discord.ui.Select(
-            placeholder="Pick buttons to show on DM update notifications (or none)...",
-            min_values=0,
-            max_values=len(UPDATE_BUTTON_KEYS),
-            options=[
-                discord.SelectOption(
-                    label=UPDATE_BUTTON_LABELS[k][0],
-                    value=k,
-                    emoji=UPDATE_BUTTON_LABELS[k][1],
-                    description=UPDATE_BUTTON_LABELS[k][2],
-                    default=(k in self._update_buttons),
-                )
-                for k in UPDATE_BUTTON_KEYS
-            ],
+    async def _close(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(view=_closed_view(self._bot))
+
+    async def _save_settings(
+        self, interaction: discord.Interaction, changes: dict[str, Any]
+    ) -> None:
+        await interaction.response.defer()
+        if interaction.user.id != self._user_id or interaction.guild_id is not None:
+            await interaction.followup.send(
+                "Open /settings in a DM to edit your DM settings.", ephemeral=True
+            )
+            return
+        ok, _ = await self._bot.premium.is_premium(
+            user_id=self._user_id, guild_id=None, interaction=interaction, dm_only=True
         )
-        select.callback = self._on_update_buttons_picked  # type: ignore[assignment]
-        buttons_row.add_item(select)
-        container.add_item(small_separator())
-        container.add_item(buttons_row)
-
-        nsfw_row = discord.ui.ActionRow()
-        nsfw_select = discord.ui.Select(
-            placeholder="NSFW cover spoilers…",
-            min_values=1,
-            max_values=1,
-            options=[
-                discord.SelectOption(
-                    label=lbl,
-                    value=val,
-                    description=desc,
-                    default=(val == self._nsfw_spoiler_mode),
-                )
-                for val, lbl, desc in _NSFW_MODE_OPTIONS
-            ],
-        )
-        nsfw_select.callback = self._on_nsfw_mode_picked  # type: ignore[assignment]
-        nsfw_row.add_item(nsfw_select)
-        container.add_item(small_separator())
-        container.add_item(nsfw_row)
-
-        self.add_item(container)
-
-    async def _toggle_notifs(self, interaction: discord.Interaction) -> None:
-        self._notifications_enabled = not self._notifications_enabled
-        await self._store.set_notifications_enabled(self._user_id, self._notifications_enabled)
-        self._rebuild()
-        await interaction.response.edit_message(view=self)
-
-    async def _toggle_paid(self, interaction: discord.Interaction) -> None:
-        self._paid_chapter_notifs = not self._paid_chapter_notifs
-        await self._store.set_paid_chapter_notifs(self._user_id, self._paid_chapter_notifs)
-        self._rebuild()
-        await interaction.response.edit_message(view=self)
-
-    async def _on_update_buttons_picked(self, interaction: discord.Interaction) -> None:
-        select = next(
-            c
-            for c in self.walk_children()
-            if isinstance(c, discord.ui.Select)
-            and c.placeholder
-            and "buttons" in c.placeholder.lower()
-        )
-        chosen = [v for v in select.values if v in UPDATE_BUTTON_KEYS]
-        await self._store.set_update_buttons(self._user_id, chosen)
-        self._update_buttons = frozenset(chosen)
-        self._rebuild()
-        if not interaction.response.is_done():
-            await interaction.response.edit_message(view=self)
-        else:
-            await interaction.edit_original_response(view=self)
-
-    async def _on_nsfw_mode_picked(self, interaction: discord.Interaction) -> None:
-        select = next(
-            c
-            for c in self.walk_children()
-            if isinstance(c, discord.ui.Select)
-            and c.placeholder
-            and c.placeholder.lower().startswith("nsfw cover spoilers")
-        )
-        mode = select.values[0]
-        await self._store.set_nsfw_spoiler_mode(self._user_id, mode)
-        self._nsfw_spoiler_mode = mode
-        self._rebuild()
-        if not interaction.response.is_done():
-            await interaction.response.edit_message(view=self)
-        else:
+        if not ok:
+            await interaction.followup.send(
+                "DM settings require premium. Use /patreon for details.", ephemeral=True
+            )
+            return
+        async with self._save_lock:
+            if changes:
+                await self._store.patch(self._user_id, changes)
+            await self.initialize()
             await interaction.edit_original_response(view=self)

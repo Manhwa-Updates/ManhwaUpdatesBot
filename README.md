@@ -87,7 +87,7 @@ This repository contains the bot source code for development and self-hosted dep
 
 A thin Discord bot delegates all manga scraping, search, chapter listing, tracking, and update detection to a separate crawler service. The bot keeps Discord-facing state locally: bookmarks, per-guild tracking, user subscriptions, guild settings, premium grants, and notification offsets.
 
-> **v1 users:** the original bot with in-bot scraping and the 25-minute polling cog is archived on the [`v1`](https://github.com/MooshiMochi/ManhwaUpdatesBot/tree/v1) branch. v2 is a clean rewrite with no shared runtime code.
+> **v1 users:** the original bot with in-bot scraping and the 25-minute polling cog is archived on the [`v1`](https://github.com/Manhwa-Updates/ManhwaUpdatesBot/tree/v1) branch. v2 is a clean rewrite with no shared runtime code.
 
 ### What changed in v2
 
@@ -112,7 +112,7 @@ Message content and presences intents are intentionally not used. Owner dev comm
 ### Local quick start
 
 ```bash
-gh repo clone MooshiMochi/ManhwaUpdatesBot
+gh repo clone Manhwa-Updates/ManhwaUpdatesBot
 cd ManhwaUpdatesBot
 python -m venv .venv
 . .venv/Scripts/activate      # Windows PowerShell: .venv\Scripts\Activate.ps1

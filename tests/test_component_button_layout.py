@@ -168,17 +168,6 @@ def test_interactive_component_buttons_are_nested_inside_containers() -> None:
             [{"website_key": "site", "channel_id": 2}],
             parent=settings.SettingsLayoutView(fake_bot, 1, guild_settings, []),
         ),
-        settings.ScanlatorAddLayoutView(
-            fake_bot,
-            1,
-            ["site"],
-            parent=settings.ScanlatorChannelsLayoutView(
-                fake_bot,
-                1,
-                [],
-                parent=settings.SettingsLayoutView(fake_bot, 1, guild_settings, []),
-            ),
-        ),
         dm_settings,
     ]
 
@@ -186,181 +175,39 @@ def test_interactive_component_buttons_are_nested_inside_containers() -> None:
         _assert_buttons_are_nested(view)
 
 
-def test_scanlator_remove_button_uses_layout_view_after_nesting() -> None:
-    class FakeStore:
-        def __init__(self) -> None:
-            self.cleared: list[tuple[int, str]] = []
-
-        async def clear_scanlator_channel(self, guild_id: int, website_key: str) -> None:
-            self.cleared.append((guild_id, website_key))
-
-        async def list_scanlator_channels(self, guild_id: int) -> list[dict]:
-            assert guild_id == 1
-            return []
-
-    class FakeResponse:
-        def __init__(self) -> None:
-            self.view: discord.ui.LayoutView | None = None
-
-        async def edit_message(self, *, view: discord.ui.LayoutView) -> None:
-            self.view = view
-
-    fake_bot = SimpleNamespace(db=None)
-    guild_settings = GuildSettings(
-        guild_id=1,
-        notifications_channel_id=None,
-        default_ping_role_id=None,
-        auto_create_role=True,
-        update_buttons=frozenset({"mark_read", "bookmark", "subscribe", "open_chapter"}),
-        system_alerts_channel_id=None,
-        bot_manager_role_id=None,
-        paid_chapter_notifs=True,
-        updated_at="2026-05-14T00:00:00",
-    )
-    parent = settings.SettingsLayoutView(fake_bot, 1, guild_settings, [])
-    view = settings.ScanlatorChannelsLayoutView(
-        fake_bot,
-        1,
-        [{"website_key": "site", "channel_id": 2}],
-        parent=parent,
-    )
-    fake_store = FakeStore()
-    view._store = fake_store
-
-    remove_button = next(
-        child
-        for child in view.walk_children()
-        if isinstance(child, discord.ui.Button) and child.label == "✕ site"
-    )
-    response = FakeResponse()
-    interaction = SimpleNamespace(response=response)
-
-    asyncio.run(remove_button.callback(interaction))
-
-    assert fake_store.cleared == [(1, "site")]
-    assert view._overrides == []
-    assert response.view is view
-
-
-def test_scanlator_add_view_paginates_all_website_options() -> None:
-    class FakeResponse:
-        def __init__(self) -> None:
-            self.view: discord.ui.LayoutView | None = None
-
-        async def edit_message(self, *, view: discord.ui.LayoutView) -> None:
-            self.view = view
-
-    def website_values(view: settings.ScanlatorAddLayoutView) -> list[str]:
-        select = next(
-            child for child in view.walk_children() if isinstance(child, discord.ui.Select)
-        )
-        return [option.value for option in select.options]
-
-    def button(view: settings.ScanlatorAddLayoutView, label: str) -> discord.ui.Button:
-        return next(
-            child
-            for child in view.walk_children()
-            if isinstance(child, discord.ui.Button) and child.label == label
-        )
-
-    website_keys = [f"site-{index:02d}" for index in reversed(range(56))]
-    website_keys.append("site-00")
-    view = settings.ScanlatorAddLayoutView(
-        SimpleNamespace(db=None),
-        1,
-        website_keys,
-        parent=SimpleNamespace(),  # type: ignore[arg-type]
+def test_settings_views_use_accented_containers_and_labeled_emoji_actions() -> None:
+    bot = SimpleNamespace(db=None)
+    guild = settings.SettingsLayoutView(bot, 1, None, [])
+    dm = settings.DmSettingsLayoutView(bot, 1)
+    dm._rebuild()
+    overrides = [{"website_key": "site", "channel_id": 2}]
+    scanlator = settings.ScanlatorChannelsLayoutView(bot, 1, overrides, parent=guild)
+    read_only = settings.ScanlatorChannelsLayoutView(
+        bot, 1, overrides, parent=guild, can_edit=False
     )
 
-    assert website_values(view) == [f"site-{index:02d}" for index in range(25)]
-    assert button(view, "Previous").disabled is True
-    assert button(view, "Page 1/3").disabled is True
-    assert button(view, "Next").disabled is False
+    for view, accent in (
+        (guild, discord.Colour.blurple()),
+        (dm, discord.Colour.purple()),
+        (scanlator, discord.Colour.teal()),
+        (read_only, discord.Colour.teal()),
+    ):
+        assert view.children[0].accent_colour == accent
+        buttons = [item for item in view.walk_children() if isinstance(item, discord.ui.Button)]
+        assert buttons and all(button.emoji and button.label for button in buttons)
 
-    response = FakeResponse()
-    interaction = SimpleNamespace(response=response)
-    asyncio.run(button(view, "Next").callback(interaction))
-
-    assert website_values(view) == [f"site-{index:02d}" for index in range(25, 50)]
-    assert button(view, "Previous").disabled is False
-    assert button(view, "Page 2/3").disabled is True
-    assert button(view, "Next").disabled is False
-
-    asyncio.run(button(view, "Next").callback(interaction))
-
-    assert website_values(view) == [f"site-{index:02d}" for index in range(50, 56)]
-    assert button(view, "Previous").disabled is False
-    assert button(view, "Page 3/3").disabled is True
-    assert button(view, "Next").disabled is True
-    assert response.view is view
-
-
-def test_scanlator_add_view_preserves_selections_across_pages() -> None:
-    class FakeResponse:
-        async def edit_message(self, *, view: discord.ui.LayoutView) -> None:
-            self.view = view
-
-    def button(view: settings.ScanlatorAddLayoutView, label: str) -> discord.ui.Button:
-        return next(
-            child
-            for child in view.walk_children()
-            if isinstance(child, discord.ui.Button) and child.label == label
-        )
-
-    def selected_website_values(view: settings.ScanlatorAddLayoutView) -> list[str]:
-        select = next(
-            child for child in view.walk_children() if isinstance(child, discord.ui.Select)
-        )
-        return [option.value for option in select.options if option.default]
-
-    def selected_channel_ids(view: settings.ScanlatorAddLayoutView) -> list[int]:
-        select = next(
-            child for child in view.walk_children() if isinstance(child, discord.ui.ChannelSelect)
-        )
-        return [value.id for value in select.default_values]
-
-    view = settings.ScanlatorAddLayoutView(
-        SimpleNamespace(db=None),
-        1,
-        [f"site-{index:02d}" for index in range(56)],
-        parent=SimpleNamespace(),  # type: ignore[arg-type]
-    )
-    view._page = 1
-    view._selected_key = "site-30"
-    view._selected_channel_id = 987
-    view._rebuild()
-
-    assert selected_website_values(view) == ["site-30"]
-    assert selected_channel_ids(view) == [987]
-
-    interaction = SimpleNamespace(response=FakeResponse())
-    asyncio.run(button(view, "Next").callback(interaction))
-    asyncio.run(button(view, "Previous").callback(interaction))
-
-    assert view._selected_key == "site-30"
-    assert view._selected_channel_id == 987
-    assert selected_website_values(view) == ["site-30"]
-    assert selected_channel_ids(view) == [987]
+    assert [
+        item.label for item in read_only.walk_children() if isinstance(item, discord.ui.Button)
+    ] == ["Back"]
+    guild.set_warnings(["Channel was deleted."])
+    assert guild.children[0].accent_colour == discord.Colour.gold()
+    guild.set_warnings([f"{settings.emojis.ERROR} Missing permissions."])
+    assert guild.children[0].accent_colour == discord.Colour.red()
 
 
 def test_neutral_component_v2_containers_do_not_set_accent_colour() -> None:
-    fake_bot = SimpleNamespace(db=None)
-    guild_settings = GuildSettings(
-        guild_id=1,
-        notifications_channel_id=None,
-        default_ping_role_id=None,
-        auto_create_role=True,
-        update_buttons=frozenset({"mark_read", "bookmark", "subscribe", "open_chapter"}),
-        system_alerts_channel_id=None,
-        bot_manager_role_id=None,
-        paid_chapter_notifs=True,
-        updated_at="2026-05-14T00:00:00",
-    )
     state = progress.ProgressLayoutState("crawl", "req-1", bot=None)
     state.add("Retrying upstream.", "warning")
-    dm_settings = settings.DmSettingsLayoutView(fake_bot, 1)
-    dm_settings._rebuild()
-
     views = [
         confirm.ConfirmLayoutView(author_id=1, prompt="Continue?"),
         dev.build_diagnostic_view(title="Output", body="ok"),
@@ -421,19 +268,6 @@ def test_neutral_component_v2_containers_do_not_set_accent_colour() -> None:
             page=1,
             total_pages=1,
         ),
-        settings.SettingsLayoutView(fake_bot, 1, guild_settings, []),
-        settings.ScanlatorChannelsLayoutView(
-            fake_bot, 1, [], parent=settings.SettingsLayoutView(fake_bot, 1, guild_settings, [])
-        ),
-        settings.ScanlatorAddLayoutView(
-            fake_bot,
-            1,
-            ["site"],
-            parent=settings.ScanlatorChannelsLayoutView(
-                fake_bot, 1, [], parent=settings.SettingsLayoutView(fake_bot, 1, guild_settings, [])
-            ),
-        ),
-        dm_settings,
         tracking.build_grouped_list_views(
             [{"title": "Series", "url": "https://example.test/series", "website_key": "site"}],
             title="Tracked Manhwa",

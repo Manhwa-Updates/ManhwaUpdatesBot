@@ -38,6 +38,8 @@ class Chapter:
         )
         url = str(data.get("url") or data.get("chapter_url") or "")
         idx_raw = data.get("index")
+        if idx_raw is None:
+            idx_raw = data.get("chapter_index")
         if isinstance(idx_raw, bool):
             index: int | None = fallback_idx
         elif isinstance(idx_raw, (int, float)):

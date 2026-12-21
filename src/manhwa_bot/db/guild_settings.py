@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from .pool import DbPool
 
@@ -13,6 +13,20 @@ _VALID_UPDATE_BUTTONS: frozenset[str] = frozenset(
 )
 
 _VALID_NSFW_SPOILER_MODES: frozenset[str] = frozenset({"always", "never", "nsfw_channel_aware"})
+
+_GUILD_PATCH_FIELDS = frozenset(
+    {
+        "notifications_channel_id",
+        "system_alerts_channel_id",
+        "default_ping_role_id",
+        "bot_manager_role_id",
+        "auto_create_role",
+        "paid_chapter_notifs",
+        "update_buttons",
+        "nsfw_spoiler_mode",
+        "group_chapter_notifications",
+    }
+)
 
 
 def _clean_nsfw_mode(value: object) -> str:
@@ -36,6 +50,53 @@ def _serialize_update_buttons(keys: Iterable[str]) -> str:
     return ",".join(valid_sorted)
 
 
+async def _patch_settings_row(
+    pool: DbPool,
+    table: Literal["guild_settings", "dm_settings"],
+    id_column: Literal["guild_id", "user_id"],
+    owner_id: int,
+    changes: Mapping[str, Any],
+    allowed_fields: frozenset[str],
+    *,
+    allow_create: bool = True,
+) -> bool:
+    if not changes:
+        return False
+    if unknown := changes.keys() - allowed_fields:
+        raise ValueError(f"Unknown settings fields: {', '.join(sorted(unknown))}")
+
+    encoded = dict(changes)
+    if "update_buttons" in encoded:
+        encoded["update_buttons"] = _serialize_update_buttons(encoded["update_buttons"])
+    if "nsfw_spoiler_mode" in encoded:
+        encoded["nsfw_spoiler_mode"] = _clean_nsfw_mode(encoded["nsfw_spoiler_mode"])
+
+    # Table/key names are constants at each call site. Column names come from the
+    # store's allowlist, and all submitted values are bound parameters.
+    if allow_create:
+        columns = ", ".join(encoded)
+        placeholders = ", ".join("?" for _ in encoded)
+        assignments = ", ".join(f"{key} = excluded.{key}" for key in encoded)
+        sql = (
+            f"INSERT INTO {table} ({id_column}, {columns}) VALUES (?, {placeholders}) "
+            f"ON CONFLICT({id_column}) DO UPDATE SET {assignments}, updated_at = CURRENT_TIMESTAMP"
+        )
+        params = (owner_id, *encoded.values())
+    else:
+        assignments = ", ".join(f"{key} = ?" for key in encoded)
+        sql = (
+            f"UPDATE {table} SET {assignments}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE {id_column} = ?"
+        )
+        params = (*encoded.values(), owner_id)
+
+    cursor = await pool.execute(sql, params)
+    try:
+        return cursor.rowcount == 1
+    finally:
+        await cursor.close()
+
+
 @dataclass(frozen=True)
 class GuildSettings:
     guild_id: int
@@ -48,6 +109,7 @@ class GuildSettings:
     update_buttons: frozenset[str]
     updated_at: str
     nsfw_spoiler_mode: str = "always"
+    group_chapter_notifications: bool = False
 
 
 def _row_to_settings(row: Any) -> GuildSettings:
@@ -62,6 +124,7 @@ def _row_to_settings(row: Any) -> GuildSettings:
         update_buttons=_parse_update_buttons(row["update_buttons"]),
         updated_at=row["updated_at"],
         nsfw_spoiler_mode=_clean_nsfw_mode(_optional_row(row, "nsfw_spoiler_mode")),
+        group_chapter_notifications=bool(_optional_row(row, "group_chapter_notifications")),
     )
 
 
@@ -82,14 +145,29 @@ class GuildSettingsStore:
         )
         return _row_to_settings(row) if row else None
 
+    async def patch(
+        self, guild_id: int, changes: Mapping[str, Any], *, allow_create: bool = True
+    ) -> bool:
+        """Write selected settings atomically and report whether a row was written."""
+        return await _patch_settings_row(
+            self._pool,
+            "guild_settings",
+            "guild_id",
+            guild_id,
+            changes,
+            _GUILD_PATCH_FIELDS,
+            allow_create=allow_create,
+        )
+
     async def upsert(self, settings: GuildSettings) -> None:
         await self._pool.execute(
             """
             INSERT INTO guild_settings
               (guild_id, notifications_channel_id, system_alerts_channel_id,
                default_ping_role_id, bot_manager_role_id,
-               paid_chapter_notifs, auto_create_role, update_buttons, nsfw_spoiler_mode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               paid_chapter_notifs, auto_create_role, update_buttons, nsfw_spoiler_mode,
+               group_chapter_notifications)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(guild_id) DO UPDATE SET
               notifications_channel_id = excluded.notifications_channel_id,
               system_alerts_channel_id = excluded.system_alerts_channel_id,
@@ -99,6 +177,7 @@ class GuildSettingsStore:
               auto_create_role         = excluded.auto_create_role,
               update_buttons           = excluded.update_buttons,
               nsfw_spoiler_mode        = excluded.nsfw_spoiler_mode,
+              group_chapter_notifications = excluded.group_chapter_notifications,
               updated_at               = CURRENT_TIMESTAMP
             """,
             (
@@ -111,7 +190,20 @@ class GuildSettingsStore:
                 int(settings.auto_create_role),
                 _serialize_update_buttons(settings.update_buttons),
                 _clean_nsfw_mode(settings.nsfw_spoiler_mode),
+                int(settings.group_chapter_notifications),
             ),
+        )
+
+    async def set_group_chapter_notifications(self, guild_id: int, enabled: bool) -> None:
+        await self._pool.execute(
+            """
+            INSERT INTO guild_settings (guild_id, group_chapter_notifications)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+              group_chapter_notifications = excluded.group_chapter_notifications,
+              updated_at = CURRENT_TIMESTAMP
+            """,
+            (guild_id, int(enabled)),
         )
 
     async def set_nsfw_spoiler_mode(self, guild_id: int, mode: str) -> None:

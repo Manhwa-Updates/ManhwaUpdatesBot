@@ -2,28 +2,28 @@
 
 from __future__ import annotations
 
-import logging
+import asyncio
 from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..checks import can_manage_guild, resolve_member
+from ..checks import resolve_member
 from ..db.guild_settings import GuildSettingsStore
 from ..ui.components.settings import (
     DmSettingsLayoutView,
     SettingsLayoutView,
+    can_edit_settings,
     collect_warnings,
 )
-
-_log = logging.getLogger(__name__)
 
 
 class SettingsCog(commands.Cog, name="Settings"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._store = GuildSettingsStore(bot.db)  # type: ignore[attr-defined]
+        self._save_lock = asyncio.Lock()
 
     @app_commands.command(
         name="settings",
@@ -44,29 +44,21 @@ class SettingsCog(commands.Cog, name="Settings"):
             )
             return
 
-        member = resolve_member(interaction)
-        if not can_manage_guild(member):
-            existing = await self._store.get(guild_id)
-            allowed = (
-                existing is not None
-                and existing.bot_manager_role_id is not None
-                and member is not None
-                and any(r.id == existing.bot_manager_role_id for r in member.roles)
-            )
-            if not allowed:
-                await interaction.response.send_message(
-                    "You need the **Manage Server** permission (or the configured bot "
-                    "manager role) to edit server settings.",
-                    ephemeral=True,
-                )
-                return
-
         gs = await self._store.get(guild_id)
+        if not can_edit_settings(resolve_member(interaction), gs):
+            await interaction.response.send_message(
+                "You need the **Manage Server** permission (or the configured bot "
+                "manager role) to edit server settings.",
+                ephemeral=True,
+            )
+            return
         scanlator_overrides = await self._store.list_scanlator_channels(guild_id)
 
-        warnings = collect_warnings(gs, guild, guild.me)
-        view = SettingsLayoutView(self.bot, guild_id, gs, scanlator_overrides)
-        view.set_warnings(warnings)
+        view = SettingsLayoutView(
+            self.bot, guild_id, gs, scanlator_overrides, save_lock=self._save_lock
+        )
+        if guild.me is not None:
+            view.set_warnings(collect_warnings(gs, guild, guild.me))
 
         await interaction.response.send_message(view=view, ephemeral=True)
 
@@ -87,7 +79,7 @@ class SettingsCog(commands.Cog, name="Settings"):
             )
             return
 
-        view = DmSettingsLayoutView(bot, interaction.user.id)
+        view = DmSettingsLayoutView(bot, interaction.user.id, save_lock=self._save_lock)
         await view.initialize()
         await interaction.response.send_message(view=view, ephemeral=True)
 

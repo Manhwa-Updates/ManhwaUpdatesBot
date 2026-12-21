@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import discord
 
 from ...crawler.chapter import Chapter
@@ -55,12 +57,13 @@ def build_chapter_update_view(
     payload: dict,
     *,
     bot: discord.Client | None = None,
+    additional_chapters: Sequence[dict] = (),
     allowed_buttons: frozenset[str] = ALL_UPDATE_BUTTONS,
     ping: str | None = None,
     spoiler: bool = False,
     cover_media_url: str | None = None,
 ) -> discord.ui.LayoutView:
-    """Build a fresh push-notification LayoutView for a new chapter.
+    """Build a fresh push-notification LayoutView for a chapter release.
 
     Must be called per delivery — views can't be shared across messages. The
     view has `timeout=None` so interactive buttons survive bot restarts
@@ -82,8 +85,7 @@ def build_chapter_update_view(
         if series_url
         else f"## {glyph}  {series_title}"
     )
-    chapter_display = chapter_markdown(chapter)
-    body = f"**New chapter:** {chapter_display}"
+    label = "New chapters" if additional_chapters else "New chapter"
 
     container = discord.ui.Container()  # no accent_colour
     gallery = hero_cover_gallery(cover_url, spoiler=spoiler)
@@ -91,18 +93,34 @@ def build_chapter_update_view(
         container.add_item(gallery)
     container.add_item(discord.ui.TextDisplay(header))
     container.add_item(small_separator())
-    container.add_item(discord.ui.TextDisplay(body))
+    if additional_chapters and "open_chapter" in allowed_buttons:
+        last_read_row = _build_button_row(
+            allowed_buttons=frozenset({"open_chapter"}),
+            website_key=website_key,
+            url_name=url_name,
+            chapter=chapter,
+            action_token=str(payload.get("action_token") or "").strip() or None,
+        )
+        if last_read_row is not None:
+            container.add_item(last_read_row)
+        allowed_buttons = allowed_buttons - {"open_chapter"}
+    for index, chapter_payload in enumerate((payload, *additional_chapters)):
+        raw = chapter_payload.get("chapter") or {}
+        item = raw if isinstance(raw, Chapter) else Chapter.from_dict(raw)
+        prefix = f"**{label}:** " if index == 0 else ""
+        container.add_item(discord.ui.TextDisplay(prefix + chapter_markdown(item)))
 
-    button_row = _build_button_row(
-        allowed_buttons=allowed_buttons,
-        website_key=website_key,
-        url_name=url_name,
-        chapter=chapter,
-        action_token=str(payload.get("action_token") or "").strip() or None,
-    )
-    if button_row is not None:
-        container.add_item(small_separator())
-        container.add_item(button_row)
+        button_row = _build_button_row(
+            allowed_buttons=allowed_buttons,
+            website_key=website_key,
+            url_name=url_name,
+            chapter=item,
+            action_token=str(chapter_payload.get("action_token") or "").strip() or None,
+        )
+        if button_row is not None:
+            if not additional_chapters:
+                container.add_item(small_separator())
+            container.add_item(button_row)
 
     footer = _notification_footer(payload)
     if footer is not None:

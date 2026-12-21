@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 
 import discord
@@ -291,14 +292,17 @@ async def _resolve_chapter_list(
     tracked: TrackedSeries | None,
     website_key: str,
     url_name: str,
+    catalog_url: str | None = None,
 ) -> list[Chapter]:
     """Fetch the crawler's chapter list for a series (empty on any failure)."""
     crawler = getattr(client, "crawler", None)
-    if crawler is None:
+    request = getattr(crawler, "request", None)
+    if not callable(request):
         return []
-    identifier = tracked.series_url if tracked is not None else url_name
+    identifier = catalog_url or (tracked.series_url if tracked is not None else url_name)
+    options = {"allow_live": False, "timeout": 3.0} if catalog_url is not None else {}
     try:
-        data = await crawler.request("chapters", website_key=website_key, url=identifier)
+        data = await request("chapters", website_key=website_key, url=identifier, **options)
     except Exception:
         _log.exception("failed to resolve chapter list for %s:%s", website_key, url_name)
         return []
@@ -306,7 +310,7 @@ async def _resolve_chapter_list(
 
 
 def _locate_chapter(
-    chapters: list[Chapter], chapter_index: int
+    chapters: list[Chapter], chapter_index: int | None, *, chapter_name: str | None = None
 ) -> tuple[int | None, Chapter | None]:
     """Find the bookmark's last-read chapter by its ``index`` field, else by position.
 
@@ -315,10 +319,25 @@ def _locate_chapter(
     the index field first and falling back to the position handles both, and the
     returned position lets callers derive the *next* chapter to read.
     """
-    for position, chapter in enumerate(chapters):
-        if chapter.index == chapter_index:
-            return position, chapter
-    if 0 <= chapter_index < len(chapters):
+    indexed = next(
+        (
+            (position, chapter)
+            for position, chapter in enumerate(chapters)
+            if chapter_index is not None and chapter.index == chapter_index
+        ),
+        None,
+    )
+    if chapter_name and (indexed is None or indexed[1].name != chapter_name):
+        matches = [
+            (position, chapter)
+            for position, chapter in enumerate(chapters)
+            if chapter.name == chapter_name
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    if indexed is not None:
+        return indexed
+    if chapter_index is not None and 0 <= chapter_index < len(chapters):
         return chapter_index, chapters[chapter_index]
     return None, None
 
@@ -344,9 +363,11 @@ def _expected_next_chapter(
 ) -> tuple[int | None, Chapter | None]:
     if not chapters:
         return None, None
-    if bookmark is None or bookmark.last_read_index is None:
+    if bookmark is None or (bookmark.last_read_index is None and not bookmark.last_read_chapter):
         return 0, chapters[0]
-    current_position, _ = _locate_chapter(chapters, bookmark.last_read_index)
+    current_position, _ = _locate_chapter(
+        chapters, bookmark.last_read_index, chapter_name=bookmark.last_read_chapter
+    )
     if current_position is None or current_position + 1 >= len(chapters):
         return None, None
     next_position = current_position + 1
@@ -365,22 +386,27 @@ async def _apply_mark_read(
     chapter_text: str,
     chapter_display: str,
     existing: Bookmark | None,
+    only_advance: bool = False,
 ) -> tuple[str, str]:
-    await toggles.save_previous(
-        user_id=interaction.user.id,
-        website_key=website_key,
-        url_name=url_name,
-        chapter_index=chapter_index,
-        bookmark=existing,
-    )
-    await store.upsert_bookmark(
+    if not only_advance:
+        await toggles.save_previous(
+            user_id=interaction.user.id,
+            website_key=website_key,
+            url_name=url_name,
+            chapter_index=chapter_index,
+            bookmark=existing,
+        )
+    updated = await store.upsert_bookmark(
         user_id=interaction.user.id,
         website_key=website_key,
         url_name=url_name,
         folder=existing.folder if existing else "Subscribed",
         last_read_chapter=chapter_text,
         last_read_index=chapter_index,
+        only_advance=only_advance,
     )
+    if only_advance and not updated:
+        return "Already marked read", "Your bookmark is already at this chapter or later."
     link = _series_link(tracked, url_name)
     description = (
         f"Marked {link} - {chapter_display} as read."
@@ -405,6 +431,8 @@ class MarkReadConfirmationView(BaseLayoutView):
         expected_next: Chapter | None,
         bookmark_snapshot: Bookmark | None,
         tracked: TrackedSeries | None,
+        only_advance: bool = False,
+        after_mark_read: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(invoker_id=invoker_id, timeout=120)
         self._website_key = website_key
@@ -414,6 +442,8 @@ class MarkReadConfirmationView(BaseLayoutView):
         self._chapter_display = chapter_display
         self._bookmark_snapshot = bookmark_snapshot
         self._tracked = tracked
+        self._only_advance = only_advance
+        self._after_mark_read = after_mark_read
 
         if expected_next is not None:
             warning = (
@@ -472,10 +502,13 @@ class MarkReadConfirmationView(BaseLayoutView):
                 chapter_text=self._chapter_text,
                 chapter_display=self._chapter_display,
                 existing=current,
+                only_advance=self._only_advance,
             )
             result = _ack_view(title=title, description=description)
         self.stop()
         await interaction.response.edit_message(view=result)
+        if self._after_mark_read is not None:
+            await self._after_mark_read()
 
     async def _discard(self, interaction: discord.Interaction) -> None:
         self.stop()
@@ -666,109 +699,137 @@ class MarkReadButton(
         return cls(match["wk"], match["un"], int(match["idx"]))
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        pool = interaction.client.db  # type: ignore[attr-defined]
-        store = BookmarkStore(pool)
-        toggles = MarkReadToggleStore(pool)
-        tracked = await TrackedStore(pool).find(self.website_key, self.url_name)
-        existing = await store.get_bookmark(interaction.user.id, self.website_key, self.url_name)
-        chapter_index = self.chapter_index
-        toggle_state = await toggles.get(
-            interaction.user.id, self.website_key, self.url_name, chapter_index
+        await mark_chapter_read(
+            interaction,
+            website_key=self.website_key,
+            url_name=self.url_name,
+            chapter_index=self.chapter_index,
         )
-        if toggle_state is not None:
-            _, current_display = await _resolve_mark_read_chapter(
-                client=interaction.client,
-                tracked=tracked,
-                website_key=self.website_key,
-                url_name=self.url_name,
-                chapter_index=chapter_index,
-            )
-            if toggle_state.previous_bookmark_exists:
-                if toggle_state.previous_last_read_index is not None:
-                    _, restored_display = await _resolve_mark_read_chapter(
-                        client=interaction.client,
-                        tracked=tracked,
-                        website_key=self.website_key,
-                        url_name=self.url_name,
-                        chapter_index=toggle_state.previous_last_read_index,
-                    )
-                else:
-                    restored_display = _chapter_markdown(
-                        toggle_state.previous_last_read_chapter or "no chapter",
-                        None,
-                    )
-            else:
-                restored_display = "no bookmark"
-            confirmation = MarkUnreadConfirmationView(
-                invoker_id=interaction.user.id,
-                website_key=self.website_key,
-                url_name=self.url_name,
-                chapter_index=chapter_index,
-                current_display=current_display,
-                restored_display=restored_display,
-                bookmark_snapshot=existing,
-                toggle_snapshot=toggle_state,
-                tracked=tracked,
-            )
-            message = await interaction.followup.send(
-                view=confirmation,
-                ephemeral=True,
-                wait=True,
-            )
-            confirmation.bind_message(message)
-            return
 
-        chapters = await _resolve_chapter_list(
+
+async def mark_chapter_read(
+    interaction: discord.Interaction,
+    *,
+    website_key: str,
+    url_name: str,
+    chapter_index: int,
+    only_advance: bool = False,
+    fallback_chapter: Chapter | None = None,
+    after_mark_read: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    if after_mark_read is None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+    else:
+        await interaction.response.defer()
+    pool = interaction.client.db  # type: ignore[attr-defined]
+    store = BookmarkStore(pool)
+    toggles = MarkReadToggleStore(pool)
+    tracked = await TrackedStore(pool).find(website_key, url_name)
+    existing = await store.get_bookmark(interaction.user.id, website_key, url_name)
+    toggle_state = (
+        None
+        if only_advance
+        else await toggles.get(interaction.user.id, website_key, url_name, chapter_index)
+    )
+    if toggle_state is not None:
+        _, current_display = await _resolve_mark_read_chapter(
             client=interaction.client,
             tracked=tracked,
-            website_key=self.website_key,
-            url_name=self.url_name,
+            website_key=website_key,
+            url_name=url_name,
+            chapter_index=chapter_index,
         )
-        clicked_position, clicked_chapter = _locate_chapter(chapters, chapter_index)
-        chapter_text, chapter_display = _clicked_chapter_details(
-            chapter=clicked_chapter,
+        if toggle_state.previous_bookmark_exists:
+            if toggle_state.previous_last_read_index is not None:
+                _, restored_display = await _resolve_mark_read_chapter(
+                    client=interaction.client,
+                    tracked=tracked,
+                    website_key=website_key,
+                    url_name=url_name,
+                    chapter_index=toggle_state.previous_last_read_index,
+                )
+            else:
+                restored_display = _chapter_markdown(
+                    toggle_state.previous_last_read_chapter or "no chapter",
+                    None,
+                )
+        else:
+            restored_display = "no bookmark"
+        confirmation = MarkUnreadConfirmationView(
+            invoker_id=interaction.user.id,
+            website_key=website_key,
+            url_name=url_name,
+            chapter_index=chapter_index,
+            current_display=current_display,
+            restored_display=restored_display,
+            bookmark_snapshot=existing,
+            toggle_snapshot=toggle_state,
             tracked=tracked,
         )
-        expected_position, expected_next = _expected_next_chapter(chapters, existing)
-        is_expected_next = (
-            clicked_position is not None
-            and expected_position is not None
-            and clicked_position == expected_position
+        message = await interaction.followup.send(
+            view=confirmation,
+            ephemeral=True,
+            wait=True,
         )
-        if not is_expected_next:
-            confirmation = MarkReadConfirmationView(
-                invoker_id=interaction.user.id,
-                website_key=self.website_key,
-                url_name=self.url_name,
-                chapter_index=chapter_index,
-                chapter_text=chapter_text,
-                chapter_display=chapter_display,
-                expected_next=expected_next,
-                bookmark_snapshot=existing,
-                tracked=tracked,
-            )
-            message = await interaction.followup.send(
-                view=confirmation,
-                ephemeral=True,
-                wait=True,
-            )
-            confirmation.bind_message(message)
-            return
+        confirmation.bind_message(message)
+        return
 
-        title, description = await _apply_mark_read(
-            interaction=interaction,
-            store=store,
-            toggles=toggles,
-            tracked=tracked,
-            website_key=self.website_key,
-            url_name=self.url_name,
+    chapters = await _resolve_chapter_list(
+        client=interaction.client,
+        tracked=tracked,
+        website_key=website_key,
+        url_name=url_name,
+    )
+    clicked_position, clicked_chapter = _locate_chapter(chapters, chapter_index)
+    chapter_text, chapter_display = _clicked_chapter_details(
+        chapter=clicked_chapter or fallback_chapter,
+        tracked=tracked,
+    )
+    expected_position, expected_next = _expected_next_chapter(chapters, existing)
+    is_expected_next = (
+        clicked_position is not None
+        and expected_position is not None
+        and clicked_position == expected_position
+    )
+    if not is_expected_next:
+        confirmation = MarkReadConfirmationView(
+            invoker_id=interaction.user.id,
+            website_key=website_key,
+            url_name=url_name,
             chapter_index=chapter_index,
             chapter_text=chapter_text,
             chapter_display=chapter_display,
-            existing=existing,
+            expected_next=expected_next,
+            bookmark_snapshot=existing,
+            tracked=tracked,
+            only_advance=only_advance,
+            after_mark_read=after_mark_read,
         )
+        message = await interaction.followup.send(
+            view=confirmation,
+            ephemeral=True,
+            wait=True,
+        )
+        confirmation.bind_message(message)
+        return
+
+    title, description = await _apply_mark_read(
+        interaction=interaction,
+        store=store,
+        toggles=toggles,
+        tracked=tracked,
+        website_key=website_key,
+        url_name=url_name,
+        chapter_index=chapter_index,
+        chapter_text=chapter_text,
+        chapter_display=chapter_display,
+        existing=existing,
+        only_advance=only_advance,
+    )
+    if after_mark_read is None:
         await _send_ack(interaction, title=title, description=description)
+    else:
+        await after_mark_read()
 
 
 class LastReadChapterButton(
@@ -818,7 +879,9 @@ class LastReadChapterButton(
                 website_key=self.website_key,
                 url_name=self.url_name,
             )
-            position, current = _locate_chapter(chapters, bookmark.last_read_index)
+            position, current = _locate_chapter(
+                chapters, bookmark.last_read_index, chapter_name=bookmark.last_read_chapter
+            )
             if position is not None and position + 1 < len(chapters):
                 nxt = chapters[position + 1]
 
