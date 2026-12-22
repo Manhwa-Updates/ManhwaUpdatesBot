@@ -108,7 +108,8 @@ class SubscriptionStore:
             )
         else:
             rows = await self._pool.fetchall(
-                "SELECT user_id FROM subscriptions WHERE website_key = ? AND url_name = ?",
+                # One DM per reader, even with both personal and server subscriptions.
+                "SELECT DISTINCT user_id FROM subscriptions WHERE website_key = ? AND url_name = ?",
                 (website_key, url_name),
             )
         return [r["user_id"] for r in rows]

@@ -85,6 +85,22 @@ def test_list_for_user_includes_matching_bookmark_last_read_chapter() -> None:
     asyncio.run(_run())
 
 
+def test_personal_and_server_subscriptions_share_one_dm_recipient() -> None:
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, store = await _make_store(tmp)
+            try:
+                for user, guild in [(42, 0), (42, 100), (43, 100)]:
+                    await store.subscribe(user, guild, "asura", "moon")
+                recipients = await store.list_subscribers_for_series("asura", "moon")
+                assert sorted(recipients) == [42, 43]
+                assert await store.list_subscribers_for_series("asura", "moon", guild_id=0) == [42]
+            finally:
+                await pool.close()
+
+    asyncio.run(_run())
+
+
 def test_unsubscribe_all_for_series_removes_only_target_series() -> None:
     async def _run() -> None:
         with tempfile.TemporaryDirectory() as tmp:
