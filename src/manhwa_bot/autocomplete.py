@@ -206,31 +206,50 @@ async def tracked_manga_in_guild_with_all(
     return [all_choice, *base[:24]]
 
 
+def _interaction_guild_id(interaction: discord.Interaction) -> int | None:
+    guild_id = getattr(interaction, "guild_id", None)
+    if guild_id is not None:
+        return int(guild_id)
+    guild = getattr(interaction, "guild", None)
+    return int(guild.id) if guild is not None else None
+
+
 async def user_subscribed_manga(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
-    """Manga the invoker is subscribed to in this guild."""
-    if interaction.guild is None:
-        return []
+    """Show this server's subscriptions, or all server subscriptions in DMs."""
     try:
         bot: Any = interaction.client
         from .db.subscriptions import SubscriptionStore
 
+        guild_id = _interaction_guild_id(interaction)
         store = SubscriptionStore(bot.db)
-        rows = await store.list_for_user(
-            interaction.user.id, guild_id=interaction.guild.id, limit=100
-        )
+        rows = await store.list_for_user(interaction.user.id, guild_id=guild_id, limit=2000)
         choices: list[app_commands.Choice[str]] = []
         for row in rows:
             website_key = row["website_key"]
             url_name = row["url_name"]
-            title = row.get("title") or url_name
-            label = _manga_choice_name(website_key, title)
-            value = series_choice_value(website_key, url_name)
+            title = row.get("title") or (
+                url_name.replace("-", " ").replace("_", " ").title()
+                if guild_id is None
+                else url_name
+            )
             if not _matches_manga_autocomplete(website_key, title, current):
                 continue
-            choices.append(app_commands.Choice(name=label[:100], value=value[:100]))
+            label = _manga_choice_name(website_key, title)
+            value = series_choice_value(website_key, url_name)
+            if guild_id is None:
+                row_guild_id = int(row["guild_id"])
+                guild = bot.get_guild(row_guild_id) if row_guild_id else None
+                scope = (
+                    "DM"
+                    if row_guild_id == 0
+                    else (guild.name if guild is not None else f"Server {row_guild_id}")
+                )
+                label = f"[{scope}] {label}"
+                value = dm_subscription_choice_value(row_guild_id, website_key, url_name)
+            choices.append(app_commands.Choice(name=label[:100], value=value))
             if len(choices) >= 25:
                 break
         return choices
@@ -249,9 +268,9 @@ async def user_subscribed_manga_with_all(
     everything, including the default ping role". Hidden when the input is
     non-empty and doesn't match.
     """
-    if interaction.guild is None:
-        return []
     base = await user_subscribed_manga(interaction, current)
+    if _interaction_guild_id(interaction) is None:
+        return base
     query = str(current or "").strip().lower()
     show_all = not query or query in "all" or query.startswith("*")
     if not show_all:
@@ -333,6 +352,12 @@ def series_choice_value(website_key: str, url_name: str) -> str:
     if len(raw) <= SERIES_VALUE_MAX_LEN:
         return raw
     return _series_token(website_key, url_name)
+
+
+def dm_subscription_choice_value(guild_id: int, website_key: str, url_name: str) -> str:
+    """Identify one server subscription within Discord's 100-character choice limit."""
+    digest = hashlib.sha1(f"{guild_id}:{website_key}:{url_name}".encode()).hexdigest()[:24]
+    return f"@{guild_id}:{digest}"
 
 
 def is_series_selection(value: str) -> bool:

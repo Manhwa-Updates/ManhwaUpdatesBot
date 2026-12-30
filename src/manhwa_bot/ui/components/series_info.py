@@ -38,6 +38,7 @@ class SeriesActionRow(discord.ui.ActionRow):
         website_key: str,
         url_name: str,
         series_url: str | None = None,
+        title: str | None = None,
         show_info_button: bool = False,
         show_bookmark_button: bool = False,
     ) -> None:
@@ -45,6 +46,7 @@ class SeriesActionRow(discord.ui.ActionRow):
         self._website_key = website_key
         self._url_name = url_name
         self._series_url = series_url
+        self._title = title
 
         sub_btn = discord.ui.Button(
             label="Track and Subscribe",
@@ -129,6 +131,7 @@ class SeriesActionRow(discord.ui.ActionRow):
             interaction.user.id, self._website_key, self._url_name
         )
         if existing is not None:
+            await bookmark_store.fill_missing_title(self._website_key, self._url_name, self._title)
             await interaction.response.send_message(
                 "You already have a bookmark for this series — use `/bookmark view`.",
                 ephemeral=True,
@@ -143,6 +146,7 @@ class SeriesActionRow(discord.ui.ActionRow):
                 folder="Reading",
                 last_read_chapter="—",
                 last_read_index=0,
+                series_title=self._title,
             )
         except Exception:
             _log.exception(

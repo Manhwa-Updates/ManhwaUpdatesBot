@@ -137,6 +137,38 @@ class BookmarksCog(commands.Cog, name="Bookmarks"):
         self._tracked = TrackedStore(bot.db)  # type: ignore[attr-defined]
         self._subs = SubscriptionStore(bot.db)  # type: ignore[attr-defined]
         self._guild_settings = GuildSettingsStore(bot.db)  # type: ignore[attr-defined]
+        self._title_task: asyncio.Task[None] | None = None
+
+    async def cog_load(self) -> None:
+        self._title_task = asyncio.create_task(
+            self._backfill_bookmark_titles(), name="bookmark-titles"
+        )
+
+    async def cog_unload(self) -> None:
+        if self._title_task is not None:
+            self._title_task.cancel()
+            await asyncio.gather(self._title_task, return_exceptions=True)
+
+    async def _backfill_bookmark_titles(self) -> None:
+        """Repair legacy bookmarks without making autocomplete wait for the crawler."""
+        try:
+            missing = await self._bookmarks.missing_title_keys()
+            for index, (website_key, url_name) in enumerate(missing):
+                # Leave room in the crawler's request budget for interactive commands.
+                if index:
+                    await asyncio.sleep(2)
+                try:
+                    data = await self.bot.crawler.request(  # type: ignore[attr-defined]
+                        "series_data", website_key=website_key, url_name=url_name, allow_live=False
+                    )
+                except CrawlerError as exc:
+                    if exc.code in {"rate_limited", "disconnected", "request_timeout"}:
+                        _log.warning("Bookmark title backfill interrupted: %s", exc.code)
+                        break
+                    continue
+                await self._bookmarks.fill_missing_title(website_key, url_name, data.get("title"))
+        except Exception:
+            _log.exception("Bookmark title backfill failed")
 
     # -- internal helpers -----------------------------------------------
 
@@ -356,7 +388,7 @@ class BookmarksCog(commands.Cog, name="Bookmarks"):
         website_key, url_name, series_url = resolved
 
         try:
-            info_data = await self.bot.crawler.request_with_progress(  # type: ignore[attr-defined]
+            info_data = resolved.info or await self.bot.crawler.request_with_progress(  # type: ignore[attr-defined]
                 "info",
                 website_key=website_key,
                 url=series_url or url_name,
@@ -390,6 +422,7 @@ class BookmarksCog(commands.Cog, name="Bookmarks"):
             folder=folder_value,
             last_read_chapter=first_label,
             last_read_index=0,
+            series_title=info_data.get("title"),
         )
         bookmark = await self._bookmarks.get_bookmark(interaction.user.id, website_key, url_name)
 

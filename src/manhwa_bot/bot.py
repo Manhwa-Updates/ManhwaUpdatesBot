@@ -26,6 +26,7 @@ from .db.patreon_links import PatreonLinkStore
 from .db.pool import DbPool
 from .db.premium_grants import PremiumGrantStore
 from .discord_log import setup_discord_logging
+from .notification_cover_relay import NotificationCoverRelay
 from .premium import (
     DiscordEntitlementsService,
     GrantsService,
@@ -97,6 +98,7 @@ class ManhwaBot(commands.Bot):
         self.config = config
         self.db = db
         self.crawler = crawler
+        self.cover_relay = NotificationCoverRelay(config.notifications)
         self._discord_ents_warmed = False
 
     async def setup_hook(self) -> None:
@@ -183,6 +185,7 @@ class ManhwaBot(commands.Bot):
         await self.crawler.stop()
         await self.db.close()
         await super().close()
+        await self.cover_relay.close()
 
     async def _on_app_command_error(
         self,

@@ -102,7 +102,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
         cfg = self.bot.config.notifications
         self._channel_sem = asyncio.Semaphore(max(1, int(cfg.fanout_concurrency)))
         self._dm_sem = asyncio.Semaphore(max(1, int(cfg.dm_fanout_concurrency)))
-        self._cover_relay = NotificationCoverRelay(cfg)
+        self._cover_relay: NotificationCoverRelay = bot.cover_relay  # type: ignore[attr-defined]
         self._consumer: NotificationConsumer | None = None
 
     async def _scanlator_name(self, website_key: str) -> str:
@@ -143,7 +143,6 @@ class UpdatesCog(commands.Cog, name="Updates"):
         if self._consumer is not None:
             await self._consumer.stop()
             self._consumer = None
-        await self._cover_relay.close()
 
     @app_commands.command(name="inbox", description="See new chapters from your subscriptions.")
     async def inbox(self, interaction: discord.Interaction) -> None:
