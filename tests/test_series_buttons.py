@@ -10,6 +10,7 @@ import pytest
 
 from manhwa_bot.cogs.catalog import CatalogCog
 from manhwa_bot.cogs.tracking import TrackingCog
+from manhwa_bot.db.guild_settings import GuildSettingsStore
 from manhwa_bot.db.migrate import apply_pending
 from manhwa_bot.db.pool import DbPool
 from manhwa_bot.db.subscriptions import SubscriptionStore
@@ -19,9 +20,12 @@ from manhwa_bot.ui.components.series_info import SeriesActionRow
 URL = "https://asura.example/solo"
 
 
-def _interaction(pool: Any, cog: Any, *, manage_roles: bool = False, dm: bool = False) -> Any:
+def _interaction(
+    pool: Any, cog: Any, *, manage_roles: bool = False, dm: bool = False, roles: Any = ()
+) -> Any:
     member = create_autospec(discord.Member, instance=True)
     member.id = 5
+    member.roles = [SimpleNamespace(id=role) for role in roles]
     member.guild_permissions = discord.Permissions(manage_roles=manage_roles)
     done = False
 
@@ -70,9 +74,13 @@ def test_more_info_shows_the_details_of_that_website() -> None:
     cog.show_info.assert_awaited_once_with(interaction, "asura", URL)
 
 
-@pytest.mark.parametrize("tracked", [True, False])
-def test_managers_track_and_subscribe_in_one_go(tmp_path: Any, tracked: bool) -> None:
+@pytest.mark.parametrize(
+    ("tracked", "access"),
+    [(True, {"manage_roles": True}), (True, {"roles": [77]}), (False, {"manage_roles": True})],
+)
+def test_managers_track_and_subscribe_in_one_go(tmp_path: Any, tracked: bool, access: Any) -> None:
     async def run(pool: DbPool) -> None:
+        await GuildSettingsStore(pool).set_bot_manager_role(1, 77)
         store = TrackedStore(pool)
         cog = create_autospec(TrackingCog, instance=True)
 
@@ -84,7 +92,7 @@ def test_managers_track_and_subscribe_in_one_go(tmp_path: Any, tracked: bool) ->
             return "asura", "solo-2"
 
         cog.track_series.side_effect = track
-        interaction = _interaction(pool, cog, manage_roles=True)
+        interaction = _interaction(pool, cog, **access)
         await _press(interaction, "Track and Subscribe")
         cog.track_series.assert_awaited_once_with(interaction, "asura", URL)
         subscribed = await SubscriptionStore(pool).is_subscribed(5, 1, "asura", "solo-2")

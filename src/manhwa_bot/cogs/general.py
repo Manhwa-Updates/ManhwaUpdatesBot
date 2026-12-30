@@ -1,10 +1,9 @@
-"""General cog — /help, /stats, /get_lost_manga, /patreon,
+"""General cog — /help, /stats, /patreon,
 /next_update_check, /translate, and Translate context menus.
 """
 
 from __future__ import annotations
 
-import io
 import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -21,9 +20,7 @@ from ..i18n.google_translate import TranslateError
 from ..ui.components.error import build_error_view
 from ..ui.components.help import (
     build_help_view,
-    build_lost_manga_view,
     build_next_update_check_views,
-    build_no_lost_manga_view,
     build_patreon_view,
     build_stats_view,
     build_status_view,
@@ -49,106 +46,6 @@ async def _premium_dm_only_predicate(interaction: discord.Interaction) -> bool:
     if not ok:
         raise app_commands.CheckFailure(PREMIUM_REQUIRED)
     return True
-
-
-async def _get_lost_entries(bot: Any) -> list[dict]:
-    """Return a list of dicts representing series/bookmarks on unsupported websites."""
-    ttl = bot.config.supported_websites_cache.ttl_seconds
-
-    async def _loader() -> list[dict]:
-        d = await bot.crawler.request("supported_websites")
-        return d.get("websites") or []
-
-    try:
-        websites: list[dict] = await bot.websites_cache.get_or_set("websites_full", _loader, ttl)
-    except CrawlerError, RequestTimeout, Disconnected:
-        websites = []
-
-    supported: set[str] = {w["key"] for w in websites if w.get("key")}
-
-    pool = bot.db
-
-    tracked_keys_rows = await pool.fetchall("SELECT DISTINCT website_key FROM tracked_series")
-    bookmark_keys_rows = await pool.fetchall("SELECT DISTINCT website_key FROM bookmarks")
-
-    all_keys: set[str] = {r["website_key"] for r in tracked_keys_rows} | {
-        r["website_key"] for r in bookmark_keys_rows
-    }
-    lost_keys = all_keys - supported
-
-    if not lost_keys:
-        return []
-
-    placeholders = ",".join("?" * len(lost_keys))
-    lost_list = list(lost_keys)
-
-    entries: list[dict] = []
-    seen: set[tuple[str, str, str]] = set()
-
-    tracked_rows = await pool.fetchall(
-        f"SELECT website_key, url_name, title, series_url FROM tracked_series"
-        f" WHERE website_key IN ({placeholders})",
-        tuple(lost_list),
-    )
-    for r in tracked_rows:
-        key = ("tracked", r["website_key"], r["url_name"])
-        if key not in seen:
-            seen.add(key)
-            entries.append(
-                {
-                    "kind": "tracked",
-                    "website_key": r["website_key"],
-                    "url_name": r["url_name"],
-                    "title": r["title"],
-                    "series_url": r["series_url"],
-                    "last_read_chapter": "",
-                }
-            )
-
-    bookmark_rows = await pool.fetchall(
-        f"""
-        SELECT b.website_key, b.url_name, b.last_read_chapter,
-               ts.title, ts.series_url
-        FROM bookmarks b
-        LEFT JOIN tracked_series ts USING (website_key, url_name)
-        WHERE b.website_key IN ({placeholders})
-        """,
-        tuple(lost_list),
-    )
-    for r in bookmark_rows:
-        key = ("bookmark", r["website_key"], r["url_name"])
-        if key not in seen:
-            seen.add(key)
-            entries.append(
-                {
-                    "kind": "bookmark",
-                    "website_key": r["website_key"],
-                    "url_name": r["url_name"],
-                    "title": r["title"] or r["url_name"],
-                    "series_url": r["series_url"] or "",
-                    "last_read_chapter": r["last_read_chapter"] or "",
-                }
-            )
-
-    return entries
-
-
-def _build_tsv(entries: list[dict]) -> bytes:
-    header = "kind\twebsite_key\turl_name\ttitle\tseries_url\tlast_read_chapter\n"
-    rows = [
-        "\t".join(
-            [
-                e["kind"],
-                e["website_key"],
-                e["url_name"],
-                e["title"],
-                e["series_url"],
-                e["last_read_chapter"],
-            ]
-        )
-        for e in entries
-    ]
-    return (header + "\n".join(rows)).encode("utf-8")
 
 
 class _TranslateToModal(discord.ui.Modal, title="Translate to…"):
@@ -312,40 +209,6 @@ class GeneralCog(commands.Cog, name="General"):
         if not isinstance(rows, list):
             return None
         return [row for row in rows if isinstance(row, dict)]
-
-    # -- /get_lost_manga -------------------------------------------------
-
-    @app_commands.command(
-        name="get_lost_manga",
-        description="Export series/bookmarks from websites no longer supported by the crawler",
-    )
-    async def get_lost_manga(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(thinking=True, ephemeral=True)
-
-        entries = await _get_lost_entries(self.bot)
-
-        if not entries:
-            await interaction.followup.send(
-                view=build_no_lost_manga_view(bot=self.bot), ephemeral=True
-            )
-            return
-
-        lost_websites = len({e["website_key"] for e in entries})
-        tsv_bytes = _build_tsv(entries)
-
-        # Send the file first (so it shows above the view), then the view.
-        await interaction.followup.send(
-            file=discord.File(io.BytesIO(tsv_bytes), filename="lost_manga.tsv"),
-            ephemeral=True,
-        )
-        await interaction.followup.send(
-            view=build_lost_manga_view(
-                entries_count=len(entries),
-                lost_websites=lost_websites,
-                bot=self.bot,
-            ),
-            ephemeral=True,
-        )
 
     # -- /translate ------------------------------------------------------
 

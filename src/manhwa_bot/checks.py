@@ -8,6 +8,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from .db.guild_settings import GuildSettings
+
 PREMIUM_REQUIRED = "premium_required"
 
 
@@ -32,6 +34,25 @@ def can_manage_guild(member: discord.Member | None) -> bool:
         return False
     perms = member.guild_permissions
     return bool(perms.administrator or perms.manage_guild)
+
+
+class TrackingDenied(app_commands.CheckFailure):
+    """Someone may not do this with ``/track``. The message says why."""
+
+
+def has_manager_role(member: discord.Member | None, settings: GuildSettings | None) -> bool:
+    """Whether a member has the bot manager role chosen in ``/settings``."""
+    role_id = settings.bot_manager_role_id if settings else None
+    return bool(member and role_id and any(role.id == role_id for role in member.roles))
+
+
+def can_manage_tracking(member: discord.Member | None, settings: GuildSettings | None) -> bool:
+    """Who may choose what a server tracks."""
+    return (
+        can_manage_guild(member)
+        or bool(member and member.guild_permissions.manage_roles)
+        or has_manager_role(member, settings)
+    )
 
 
 def has_premium(*, dm_only: bool = False):
