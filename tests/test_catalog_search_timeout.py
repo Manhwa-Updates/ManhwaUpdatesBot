@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 from manhwa_bot.cogs.catalog import CatalogCog
 
@@ -55,5 +56,30 @@ def test_search_uses_crawler_timeout_as_payload_not_ws_response_deadline() -> No
         assert kwargs["website_key"] == "aniwatch"
         assert kwargs["timeout_ms"] == 15_000
         assert "timeout" not in kwargs
+
+    asyncio.run(_run())
+
+
+def test_default_search_displays_failed_source_names_from_crawler() -> None:
+    async def _run() -> None:
+        request = AsyncMock(
+            return_value={
+                "results": [],
+                "failed_websites": [{"website_key": "example", "reason": "Search timed out"}],
+            }
+        )
+        bot = SimpleNamespace(crawler=SimpleNamespace(request_with_progress=request), db=None)
+        interaction = _FakeInteraction()
+        cog = CatalogCog(bot)  # type: ignore[arg-type]
+
+        await CatalogCog.search.callback(cog, interaction, "solo")  # type: ignore[arg-type]
+
+        assert "website_key" not in request.await_args.kwargs
+        assert request.await_args.kwargs["on_partial"] is not None
+        view = interaction.edits[-1]["view"]
+        assert any(
+            "Failed websites:** example" in getattr(item, "content", "")
+            for item in view.walk_children()
+        )
 
     asyncio.run(_run())

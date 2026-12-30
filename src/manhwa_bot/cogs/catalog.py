@@ -280,7 +280,11 @@ class CatalogCog(commands.Cog, name="Catalog"):
             return
 
         results: list[dict] = data.get("results") or []
-        failed: list[str] = data.get("failed_websites") or []
+        failed: list[str] = []
+        for failure in data.get("failed_websites") or []:
+            key = failure.get("website_key") if isinstance(failure, dict) else failure
+            if key:
+                failed.append(str(key))
 
         if not results:
             terminal_started = True
