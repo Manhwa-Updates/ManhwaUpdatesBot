@@ -242,7 +242,6 @@ def test_neutral_component_v2_containers_do_not_set_accent_colour() -> None:
         help.build_patreon_view(bot=None),
         help.build_next_update_check_views([("site", None)], bot=None)[0],
         help.build_translation_view(text="hola", translated="hello", lang_from="es", lang_to="en"),
-        help.build_lost_manga_view(entries_count=1, lost_websites=1),
         chapter_list.build_chapter_list_views([], manga_title="Series", manga_url=None, bot=None)[
             0
         ],
@@ -300,7 +299,6 @@ def test_error_and_success_component_v2_containers_keep_accent_colour() -> None:
             is_dm=False,
         ),
         tracking.build_role_managed_view(),
-        help.build_no_lost_manga_view(),
     ]
 
     for view in views:
@@ -564,6 +562,8 @@ class _Role:
 
 
 class _Permissions:
+    administrator = False
+
     def __init__(self, *, read_messages: bool = True, manage_roles: bool = False) -> None:
         self.read_messages = read_messages
         self.manage_roles = manage_roles

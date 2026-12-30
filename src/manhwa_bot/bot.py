@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .cache import TtlCache
-from .checks import PREMIUM_REQUIRED
+from .checks import PREMIUM_REQUIRED, TrackingDenied
 from .cogs import COGS
 from .config import AppConfig
 from .crawler.client import CrawlerClient
@@ -201,6 +201,13 @@ class ManhwaBot(commands.Bot):
                     await interaction.response.send_message(view=view, ephemeral=True)
             except discord.HTTPException:
                 _log.exception("Failed to send premium upgrade view")
+            return
+
+        if isinstance(error, TrackingDenied):
+            await interaction.response.send_message(
+                view=build_error_view(str(error), source=SOURCE_PERMISSION, bot=self),
+                ephemeral=True,
+            )
             return
 
         original = getattr(error, "original", None) or error

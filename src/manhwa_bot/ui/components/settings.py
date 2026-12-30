@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 import discord
 
-from ...checks import can_manage_guild, resolve_member
+from ...checks import can_manage_guild, has_manager_role, resolve_member
 from ...db.dm_settings import DmSettings, DmSettingsStore
 from ...db.guild_settings import GuildSettings, GuildSettingsStore
 from .. import emojis
@@ -125,10 +125,7 @@ _MANAGE_OVERRIDES = "You need the **Manage Server** permission to edit scanlator
 
 
 def can_edit_settings(member: discord.Member | None, settings: GuildSettings | None) -> bool:
-    if can_manage_guild(member):
-        return True
-    manager_role_id = settings.bot_manager_role_id if settings else None
-    return bool(member and manager_role_id and any(r.id == manager_role_id for r in member.roles))
+    return can_manage_guild(member) or has_manager_role(member, settings)
 
 
 def _guild_defaults(guild_id: int) -> GuildSettings:

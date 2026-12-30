@@ -11,8 +11,9 @@ from typing import Any
 
 import discord
 
-from ...checks import resolve_member
+from ...checks import can_manage_tracking, resolve_member
 from ...db.bookmarks import BookmarkStore
+from ...db.guild_settings import GuildSettingsStore
 from ...db.subscriptions import SubscriptionStore
 from ...db.tracked import TrackedStore
 from .. import emojis
@@ -89,7 +90,7 @@ class SeriesActionRow(discord.ui.ActionRow):
             tracked = await tracked_store.find_in_guild(guild_id, website_key, url_name)
             member = resolve_member(interaction)
             # The same people who may use /track new.
-            can_track = member is not None and member.guild_permissions.manage_roles
+            can_track = can_manage_tracking(member, await GuildSettingsStore(bot.db).get(guild_id))
         else:
             mine = await sub_store.is_subscribed(interaction.user.id, 0, website_key, url_name)
             tracked = await tracked_store.find(website_key, url_name) if mine else None
@@ -107,7 +108,7 @@ class SeriesActionRow(discord.ui.ActionRow):
         if tracked is None:
             await interaction.response.send_message(
                 "This series isn't tracked on this website yet. "
-                "Use this button in our DMs, or ask someone who can manage roles to track it.",
+                "Use this button in our DMs, or ask a server or bot manager to track it.",
                 ephemeral=True,
             )
             return

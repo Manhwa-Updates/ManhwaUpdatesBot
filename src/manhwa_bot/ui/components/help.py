@@ -11,7 +11,6 @@ from collections.abc import Iterable
 
 import discord
 
-from .. import emojis
 from .base import (
     LIST_MAX,
     BaseLayoutView,
@@ -118,7 +117,7 @@ def build_help_view(
     container.add_item(small_separator())
     container.add_item(
         discord.ui.TextDisplay(
-            "**📌  Tracking** *(Servers: requires Manage Roles. DMs: open to everyone)*\n"
+            "**📌  Tracking** *(Servers: requires Manage Roles or the bot manager role. DMs: open to everyone)*\n"
             "• `/track new` — Get a manga's new releases in this server or your DMs. "
             "Optional `ping_role` in servers.\n"
             "• `/track update` — Update the ping role for a tracked manga. *(Servers only)*\n"
@@ -423,51 +422,6 @@ def build_translation_view(
         footer_section(bot),
     )
 
-    view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
-    view.add_item(container)
-    return view
-
-
-# ---------------------------------------------------------------------------
-# /get_lost_manga
-# ---------------------------------------------------------------------------
-
-
-def build_lost_manga_view(
-    *,
-    entries_count: int,
-    lost_websites: int,
-    bot: discord.Client | None = None,
-) -> discord.ui.LayoutView:
-    plural_e = "y" if entries_count == 1 else "ies"
-    plural_w = "" if lost_websites == 1 else "s"
-    body = (
-        f"**{entries_count}** entr{plural_e} from **{lost_websites}** lost website{plural_w}."
-        "\nDownload the TSV attached above to see the full list."
-    )
-    container = discord.ui.Container(
-        discord.ui.TextDisplay("## 🗺️  Lost Manga Export"),
-        small_separator(),
-        discord.ui.TextDisplay(body),
-        small_separator(),
-        footer_section(bot),
-    )
-    view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
-    view.add_item(container)
-    return view
-
-
-def build_no_lost_manga_view(*, bot: discord.Client | None = None) -> discord.ui.LayoutView:
-    container = discord.ui.Container(
-        discord.ui.TextDisplay(f"## {emojis.CHECK}  All clear"),
-        small_separator(),
-        discord.ui.TextDisplay(
-            "No lost entries found — all your series are on supported websites."
-        ),
-        small_separator(),
-        footer_section(bot),
-        accent_colour=discord.Colour.green(),
-    )
     view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
     view.add_item(container)
     return view

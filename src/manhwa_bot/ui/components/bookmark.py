@@ -12,6 +12,7 @@ from weakref import WeakSet
 
 import discord
 
+from ...checks import can_manage_tracking
 from ...crawler.chapter import Chapter
 from ...db.bookmarks import Bookmark, BookmarkStore
 from ...db.guild_settings import GuildSettingsStore
@@ -816,20 +817,11 @@ class BookmarkBrowserView(BaseLayoutView):
         return channel
 
     async def _can_manage_tracking(self, guild_id: int, member: discord.Member) -> bool:
-        perms = getattr(member, "guild_permissions", None)
-        if bool(getattr(perms, "manage_roles", False)) or bool(
-            getattr(perms, "manage_guild", False)
-        ):
-            return True
         try:
             settings = await self._guild_settings.get(guild_id)
         except Exception:
             settings = None
-        manager_role_id = getattr(settings, "bot_manager_role_id", None)
-        return bool(
-            manager_role_id
-            and any(getattr(role, "id", None) == manager_role_id for role in member.roles)
-        )
+        return can_manage_tracking(member, settings)
 
     async def _resolve_channel_id(self, guild_id: int, website_key: str) -> int | None:
         try:

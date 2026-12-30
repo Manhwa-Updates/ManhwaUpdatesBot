@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import autocomplete
+from ..checks import TrackingDenied, can_manage_tracking, resolve_member
 from ..crawler.chapter import Chapter
 from ..crawler.errors import CrawlerError, Disconnected, RequestTimeout
 from ..crawler.website_detect import detect_website_key, series_url_from_maybe_chapter_url
@@ -56,10 +57,40 @@ class TrackingCog(commands.Cog, name="Tracking"):
     track = app_commands.Group(
         name="track",
         description="Track a manga to get release notifications in this server or your DMs.",
+        # No default_permissions: Discord would hide the commands from bot managers.
+        # interaction_check decides instead.
         guild_only=False,
-        # Discord applies this in servers only, so anyone can track in their own DMs.
-        default_permissions=discord.Permissions(manage_roles=True),
     )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Anyone may track in their DMs. In a server, only its managers may."""
+        if interaction.guild_id is None:
+            return True
+        member = resolve_member(interaction)
+        settings = await self._guild_settings.get(interaction.guild_id)
+        if not can_manage_tracking(member, settings):
+            raise TrackingDenied(
+                "To use `/track` in this server, you need the **Manage Roles** permission or the "
+                "bot manager role set in `/settings`. You can use it in my DMs without either."
+            )
+        if member is not None and member.guild_permissions.manage_roles:
+            return True
+
+        # /subscribe hands out ping roles and /track remove can delete them, so neither may
+        # reach further than the permissions this person already has.
+        options = interaction.namespace
+        if options.delete_role:
+            raise TrackingDenied(
+                "You need the **Manage Roles** permission to delete a ping role. "
+                "Turn off `delete_role` to stop tracking and keep the role."
+            )
+        role = options.ping_role or options.role
+        if role is not None and role.permissions.value & ~role.guild.default_role.permissions.value:
+            raise TrackingDenied(
+                "That role gives its members extra permissions, so you need the **Manage Roles** "
+                "permission to use it as a ping role. Please pick a plain role."
+            )
+        return True
 
     async def _tracked_here(
         self, interaction: discord.Interaction
