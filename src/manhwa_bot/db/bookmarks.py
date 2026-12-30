@@ -18,6 +18,7 @@ class Bookmark:
     last_read_index: int | None
     created_at: str
     updated_at: str
+    series_title: str | None = None
 
 
 def _row_to_bookmark(row: Any) -> Bookmark:
@@ -30,6 +31,7 @@ def _row_to_bookmark(row: Any) -> Bookmark:
         last_read_index=row["last_read_index"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        series_title=row["series_title"],
     )
 
 
@@ -47,18 +49,24 @@ class BookmarkStore:
         last_read_index: int | None = None,
         *,
         only_advance: bool = False,
+        series_title: str | None = None,
     ) -> bool:
         cursor = await self._pool.execute(
             """
             INSERT INTO bookmarks
-              (user_id, website_key, url_name, folder, last_read_chapter, last_read_index)
-            VALUES (?, ?, ?, ?, ?, ?)
+              (user_id, website_key, url_name, folder, last_read_chapter, last_read_index, series_title)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(
+              NULLIF(NULLIF(TRIM(?7), ''), ?3),
+              (SELECT NULLIF(NULLIF(TRIM(title), ''), ?3) FROM tracked_series
+               WHERE website_key = ?2 AND url_name = ?3)
+            ))
             ON CONFLICT(user_id, website_key, url_name) DO UPDATE SET
-              folder            = CASE WHEN ? THEN bookmarks.folder ELSE excluded.folder END,
+              series_title      = COALESCE(excluded.series_title, bookmarks.series_title),
+              folder            = CASE WHEN ?8 THEN bookmarks.folder ELSE excluded.folder END,
               last_read_chapter = excluded.last_read_chapter,
               last_read_index   = excluded.last_read_index,
               updated_at        = CURRENT_TIMESTAMP
-            WHERE NOT ? OR bookmarks.last_read_index IS NULL
+            WHERE NOT ?8 OR bookmarks.last_read_index IS NULL
               OR excluded.last_read_index > bookmarks.last_read_index
             """,
             (
@@ -68,7 +76,7 @@ class BookmarkStore:
                 folder,
                 last_read_chapter,
                 last_read_index,
-                only_advance,
+                series_title,
                 only_advance,
             ),
         )
@@ -119,38 +127,43 @@ class BookmarkStore:
         limit: int = 25,
         offset: int = 0,
     ) -> list[tuple[Bookmark, str]]:
-        """Like :meth:`list_user_bookmarks` but pairs each row with a display title.
-
-        The title is ``tracked_series.title`` when the series is also tracked; it
-        falls back to the bookmark's ``url_name`` slug otherwise.
-        """
-        if folder is not None:
-            rows = await self._pool.fetchall(
-                """
-                SELECT b.*, COALESCE(t.title, b.url_name) AS display_title
-                FROM bookmarks b
-                LEFT JOIN tracked_series t
-                  ON t.website_key = b.website_key AND t.url_name = b.url_name
-                WHERE b.user_id = ? AND b.folder = ?
-                ORDER BY b.updated_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (user_id, folder, limit, offset),
-            )
-        else:
-            rows = await self._pool.fetchall(
-                """
-                SELECT b.*, COALESCE(t.title, b.url_name) AS display_title
-                FROM bookmarks b
-                LEFT JOIN tracked_series t
-                  ON t.website_key = b.website_key AND t.url_name = b.url_name
-                WHERE b.user_id = ?
-                ORDER BY b.updated_at DESC
-                LIMIT ? OFFSET ?
-                """,
-                (user_id, limit, offset),
-            )
+        """Prefer the current tracked title, then the title saved with the bookmark."""
+        rows = await self._pool.fetchall(
+            """
+            SELECT b.*, COALESCE(NULLIF(NULLIF(TRIM(t.title), ''), b.url_name),
+                                 b.series_title, b.url_name) AS display_title
+            FROM bookmarks b LEFT JOIN tracked_series t USING (website_key, url_name)
+            WHERE b.user_id = ? AND (? IS NULL OR b.folder = ?)
+            ORDER BY b.updated_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (user_id, folder, folder, limit, offset),
+        )
         return [(_row_to_bookmark(r), str(r["display_title"])) for r in rows]
+
+    async def missing_title_keys(self) -> list[tuple[str, str]]:
+        rows = await self._pool.fetchall(
+            """
+            SELECT b.website_key, b.url_name
+            FROM bookmarks b LEFT JOIN tracked_series t USING (website_key, url_name)
+            WHERE b.series_title IS NULL AND NULLIF(NULLIF(TRIM(t.title), ''), b.url_name) IS NULL
+            GROUP BY b.website_key, b.url_name
+            ORDER BY MAX(b.updated_at) DESC
+            """
+        )
+        return [(r["website_key"], r["url_name"]) for r in rows]
+
+    async def fill_missing_title(self, website_key: str, url_name: str, title: str | None) -> None:
+        """Fill only missing titles, preserving reading progress and sort order."""
+        title = (title or "").strip()
+        if title and title != url_name:
+            await self._pool.execute(
+                """
+                UPDATE bookmarks SET series_title = ?
+                WHERE website_key = ? AND url_name = ? AND series_title IS NULL
+                """,
+                (title, website_key, url_name),
+            )
 
     async def delete_bookmark(self, user_id: int, website_key: str, url_name: str) -> None:
         await self._pool.execute(

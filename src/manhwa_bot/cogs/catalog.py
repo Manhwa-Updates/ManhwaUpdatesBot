@@ -16,6 +16,7 @@ from ..checks import has_premium
 from ..crawler.errors import CrawlerError, Disconnected, RequestTimeout
 from ..crawler.website_detect import detect_website_key, series_url_from_maybe_chapter_url
 from ..db.tracked import TrackedStore
+from ..notification_cover_relay import edit_with_cover
 from ..ui.components.chapter_list import build_chapter_list_views, build_supported_websites_views
 from ..ui.components.error import SOURCE_CRAWLER, build_error_view
 from ..ui.components.paginator import LayoutPaginator
@@ -303,6 +304,7 @@ class CatalogCog(commands.Cog, name="Catalog"):
                     website_key=wk,
                     url_name=un,
                     series_url=su,
+                    title=item.get("title"),
                     show_info_button=True,
                     show_bookmark_button=True,
                 )
@@ -424,6 +426,7 @@ class CatalogCog(commands.Cog, name="Catalog"):
             website_key=website_key,
             url_name=url_name or identifier,
             series_url=merged.get("series_url"),
+            title=merged.get("title"),
             show_bookmark_button=True,
         )
 
@@ -437,7 +440,12 @@ class CatalogCog(commands.Cog, name="Catalog"):
         )
         terminal_started = True
         async with progress_edit_lock:
-            await progress_message.edit(view=view)
+            await edit_with_cover(
+                progress_message.edit,
+                view=view,
+                website_key=website_key,
+                relay=self.bot.cover_relay,  # type: ignore[attr-defined]
+            )
 
     async def _resolve_url_name(self, website_key: str, identifier: str) -> str | None:
         """Best-effort lookup: convert a series URL into a stored ``url_name``."""

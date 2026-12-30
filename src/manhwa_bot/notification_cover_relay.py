@@ -5,7 +5,7 @@ import hashlib
 import io
 import logging
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
 from typing import Any
@@ -18,6 +18,8 @@ from .config import NotificationsConfig
 
 _log = logging.getLogger(__name__)
 _ELIGIBLE_WEBSITES = frozenset({"comix"})
+# Deferred commands can wait for a cold ImgBB connection without delaying chapter alerts.
+_COMMAND_TIMEOUT_SECONDS = 12.0
 _IMAGE_EXTENSIONS = {
     "image/gif": ".gif",
     "image/jpeg": ".jpg",
@@ -60,10 +62,10 @@ class NotificationCoverRelay:
         self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
         self._cache_bytes = 0
         self._cache_lock = asyncio.Lock()
-        self._inflight: dict[str, asyncio.Task[CoverAttachmentAsset | None]] = {}
+        self._inflight: dict[tuple[str, float], asyncio.Task[CoverAttachmentAsset | None]] = {}
 
     async def prepare(
-        self, *, website_key: str, cover_url: str | None
+        self, *, website_key: str, cover_url: str | None, timeout_seconds: float | None = None
     ) -> CoverAttachmentAsset | None:
         if not self._config.cover_attachment_enabled:
             self._fallback("disabled")
@@ -75,7 +77,8 @@ class NotificationCoverRelay:
         if validated is None:
             return None
 
-        task: asyncio.Task[CoverAttachmentAsset | None]
+        timeout = timeout_seconds or self._config.cover_attachment_timeout_seconds
+        key = (validated, timeout)
         async with self._cache_lock:
             self._purge_expired_cache_entries()
             cached = self._cache.get(validated)
@@ -86,10 +89,10 @@ class NotificationCoverRelay:
                     len(cached.asset.data),
                 )
                 return cached.asset
-            task = self._inflight.get(validated)
+            task = self._inflight.get(key)
             if task is None:
-                task = asyncio.create_task(self._download_and_cache(validated))
-                self._inflight[validated] = task
+                task = asyncio.create_task(self._download_and_cache(validated, timeout))
+                self._inflight[key] = task
         try:
             return await task
         except TimeoutError:
@@ -101,8 +104,8 @@ class NotificationCoverRelay:
             _log.debug("cover_relay request failed", exc_info=True)
         finally:
             async with self._cache_lock:
-                if self._inflight.get(validated) is task:
-                    self._inflight.pop(validated, None)
+                if self._inflight.get(key) is task:
+                    self._inflight.pop(key, None)
         return None
 
     async def close(self) -> None:
@@ -144,8 +147,8 @@ class NotificationCoverRelay:
             return None
         return candidate
 
-    async def _download_and_cache(self, url: str) -> CoverAttachmentAsset | None:
-        asset = await self._download(url)
+    async def _download_and_cache(self, url: str, timeout: float) -> CoverAttachmentAsset | None:
+        asset = await self._download(url, timeout)
         if asset is None:
             return None
         async with self._cache_lock:
@@ -173,10 +176,12 @@ class NotificationCoverRelay:
             entry = self._cache.pop(url)
             self._cache_bytes -= len(entry.asset.data)
 
-    async def _download(self, url: str) -> CoverAttachmentAsset | None:
+    async def _download(self, url: str, timeout: float) -> CoverAttachmentAsset | None:
         session = self._get_session()
         started = monotonic()
-        async with session.get(url, allow_redirects=False) as response:
+        async with session.get(
+            url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=timeout)
+        ) as response:
             if int(response.status) in {301, 302, 303, 307, 308}:
                 self._fallback("redirect")
                 return None
@@ -216,10 +221,7 @@ class NotificationCoverRelay:
 
     def _get_session(self) -> Any:
         if self._session is None:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=self._config.cover_attachment_timeout_seconds),
-                trust_env=False,
-            )
+            self._session = aiohttp.ClientSession(trust_env=False)
         return self._session
 
     @staticmethod
@@ -227,4 +229,40 @@ class NotificationCoverRelay:
         _log.info("cover_relay fallback website=comix reason=%s", reason)
 
 
-__all__ = ["CoverAttachmentAsset", "NotificationCoverRelay"]
+async def edit_with_cover(
+    edit: Callable[..., Awaitable[object]],
+    *,
+    view: discord.ui.LayoutView,
+    website_key: str,
+    relay: NotificationCoverRelay,
+) -> None:
+    """Finish a command's progress message with its single cover hosted by Discord."""
+    if website_key not in _ELIGIBLE_WEBSITES:
+        await edit(view=view)
+        return
+
+    for gallery in view.walk_children():
+        if not isinstance(gallery, discord.ui.MediaGallery) or len(gallery.items) != 1:
+            continue
+        item = gallery.items[0]
+        original = item.media
+        asset = await relay.prepare(
+            website_key=website_key,
+            cover_url=original.url,
+            timeout_seconds=_COMMAND_TIMEOUT_SECONDS,
+        )
+        if asset is None:
+            break
+        item.media = asset.uri
+        try:
+            await edit(view=view, attachments=[asset.to_file()])
+            return
+        except discord.HTTPException, aiohttp.ClientError, OSError:
+            # A failed upload must not hide an already-saved tracking result.
+            item.media = original
+            _log.info("cover_relay fallback website=comix reason=upload")
+            break
+    await edit(view=view)
+
+
+__all__ = ["CoverAttachmentAsset", "NotificationCoverRelay", "edit_with_cover"]
