@@ -199,20 +199,24 @@ def build_stats_view(
     bot: discord.Client | None,
     website_health: list[dict] | None = None,
 ) -> discord.ui.LayoutView:
-    """Show website health first, followed by bot and library statistics."""
+    """Show the bot's reach, crawler health, and library activity."""
     container = discord.ui.Container(
-        discord.ui.TextDisplay("## Manhwa Updates Bot"),
-        discord.ui.TextDisplay(_website_health_block(website_health)),
+        discord.ui.TextDisplay(
+            "## Manhwa Updates Bot · Stats\n"
+            f"**{guilds_count:,}** servers · **{users_count:,}** users"
+        ),
+        small_separator(),
+        discord.ui.TextDisplay(f"### Website status\n{_website_health_block(website_health)}"),
         _website_status_link(),
         small_separator(),
         discord.ui.TextDisplay(
-            f"**Library**\n{bookmarks_count:,} bookmarks · {tracks_count:,} tracked · "
-            f"{subs_count:,} subscriptions\n"
-            f"{manhwa_count:,} series · {websites_count:,} supported websites"
+            "### Library\n"
+            f"**{manhwa_count:,}** series · **{websites_count:,}** supported websites\n"
+            f"**{tracks_count:,}** series tracked in servers\n"
+            f"**{bookmarks_count:,}** bookmarks · **{subs_count:,}** subscriptions"
         ),
         discord.ui.TextDisplay(
-            f"**Bot**\n{guilds_count:,} servers · {users_count:,} users\n"
-            f"Started <t:{start_unix}:R> · Created <t:{bot_created_unix}:R>"
+            f"-# Bot started <t:{start_unix}:R> · Account created <t:{bot_created_unix}:R>"
         ),
     )
     view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
@@ -238,32 +242,36 @@ def build_status_view(rows: list[dict] | None) -> discord.ui.LayoutView:
     return view
 
 
+_BROKEN_STATES = {
+    "schema": "needs a fix on our side",
+    "blocked": "blocking the bot",
+    "moved": "changed address",
+    "down": "website is down",
+}
+
+
 def _website_health_block(rows: list[dict] | None, *, limit: int = 4) -> str:
     if not rows or not any(row.get("state") for row in rows):
         return "Website status is temporarily unavailable."
 
     counts = Counter(row.get("state") for row in rows)
-    failed = counts["check_failed"]
-    check_label = "check" if failed == 1 else "checks"
-    unverified = len(rows) - counts["scrape_ok"] - counts["reachable"] - failed - counts["disabled"]
+    problems = [row for row in rows if row.get("state") in _BROKEN_STATES]
+    untested = len(rows) - counts["working"] - counts["partly"] - len(problems) - counts["disabled"]
     lines = [
-        f"**{failed} failed {check_label}** · {unverified} unverified · {counts['disabled']} disabled",
-        f"{counts['scrape_ok']} recent scrape successes · {counts['reachable']} homepage reachable",
+        f"**{counts['working']} working** · {counts['partly']} partly working",
+        f"{len(problems)} not working · {untested} not tested · {counts['disabled']} disabled",
     ]
-    problems = [row for row in rows if row.get("state") == "check_failed"]
     if problems:
         lines.append("")
     for row in problems[:limit]:
         name = discord.utils.escape_markdown(
             safe_truncate(str(row.get("display_name") or row.get("website_key") or "Website"), 64)
         )
-        code = row.get("http_status")
-        detail = f"HTTP {code}" if isinstance(code, int) else "crawler check failed"
-        lines.append(f"• **{name}** · {detail}")
+        lines.append(f"• **{name}** · {_BROKEN_STATES[row['state']]}")
     if len(problems) > limit:
         lines.append(f"{len(problems) - limit} more in the full report.")
     lines.append(
-        "-# A reachable homepage confirms access. A recent scrape confirms a crawler operation worked."
+        "-# Working means the bot can read a website's latest releases, series, chapters and search."
     )
     return "\n".join(lines)
 

@@ -18,20 +18,20 @@ def _collect_text(view) -> str:
     return "\n".join(out)
 
 
-def test_status_prioritizes_failed_checks_and_labels_homepage_evidence() -> None:
+def test_status_names_the_fault_of_each_broken_website() -> None:
     view = build_status_view(
         [
-            {"display_name": "Manga Reader", "state": "check_failed", "http_status": 522},
-            {"display_name": "Manga Plus", "state": "reachable"},
+            {"display_name": "Manga Reader", "state": "schema"},
+            {"display_name": "Manga Plus", "state": "partly"},
             {"display_name": "Old Site", "state": "disabled"},
         ]
     )
     text = _collect_text(view)
-    assert "1 failed check" in text
-    assert "1 homepage reachable" in text
+    assert "1 not working" in text
+    assert "1 partly working" in text
     assert "1 disabled" in text
     assert "Manga Reader" in text
-    assert "HTTP 522" in text
+    assert "needs a fix on our side" in text
     assert "Old Site" not in text
 
 
@@ -56,21 +56,16 @@ def test_stats_view_renders_readable_metrics_and_timestamps() -> None:
 
     assert "```" not in text
 
-    # All seven count metrics are present.
-    for label in (
-        "bookmarks",
-        "tracked",
-        "subscriptions",
-        "series",
-        "websites",
-        "servers",
-        "users",
+    for metric in (
+        "**1,234** bookmarks",
+        "**567** series tracked in servers",
+        "**89** subscriptions",
+        "**2,345** series",
+        "**42** supported websites",
+        "**1,011** servers",
+        "**890** users",
     ):
-        assert label in text, f"missing metric label: {label}"
-
-    # Values render (thousands separators are fine).
-    assert "1,234" in text
-    assert "2,345" in text
+        assert metric in text
 
     # Uptime / Born stay as relative timestamps (cannot live inside a code block).
     assert "<t:1000:R>" in text
@@ -92,19 +87,18 @@ def test_stats_view_renders_website_health_when_provided() -> None:
         website_health=[
             {
                 "website_key": "comix",
-                "state": "check_failed",
-                "http_status": 403,
+                "state": "blocked",
             },
             {
                 "website_key": "asura",
-                "state": "scrape_ok",
+                "state": "working",
             },
         ],
     )
     text = _collect_text(view)
     assert "comix" in text
-    assert "HTTP 403" in text
-    assert "1 recent scrape successes" in text
+    assert "blocking the bot" in text
+    assert "1 working" in text
 
 
 def test_stats_view_reports_website_health_when_unavailable() -> None:
@@ -124,7 +118,7 @@ def test_stats_view_reports_website_health_when_unavailable() -> None:
     assert "Website status is temporarily unavailable." in text
 
 
-def test_stats_shows_crawler_health_before_metrics() -> None:
+def test_stats_shows_top_counts_then_website_status_then_library() -> None:
     view = build_stats_view(
         bookmarks_count=1,
         tracks_count=22,
@@ -138,4 +132,5 @@ def test_stats_shows_crawler_health_before_metrics() -> None:
         bot=None,
     )
     text = _collect_text(view)
-    assert text.index("Website status") < text.index("Library")
+    assert text.index("**66** servers") < text.index("Website status") < text.index("Library")
+    assert text.index("**777** users") < text.index("Website status")
