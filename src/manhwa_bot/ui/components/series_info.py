@@ -7,9 +7,11 @@ buttons appended to series cards. Replaces the legacy ``SubscribeView``.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import discord
 
+from ...checks import resolve_member
 from ...db.bookmarks import BookmarkStore
 from ...db.subscriptions import SubscriptionStore
 from ...db.tracked import TrackedStore
@@ -41,6 +43,7 @@ class SeriesActionRow(discord.ui.ActionRow):
         title: str | None = None,
         show_info_button: bool = False,
         show_bookmark_button: bool = False,
+        subscribe_label: str = "Track and Subscribe",
     ) -> None:
         super().__init__()
         self._website_key = website_key
@@ -49,7 +52,7 @@ class SeriesActionRow(discord.ui.ActionRow):
         self._title = title
 
         sub_btn = discord.ui.Button(
-            label="Track and Subscribe",
+            label=safe_truncate(subscribe_label, 80),
             style=discord.ButtonStyle.blurple,
             emoji="📚",
         )
@@ -75,35 +78,50 @@ class SeriesActionRow(discord.ui.ActionRow):
             self.add_item(bm_btn)
 
     async def _on_subscribe(self, interaction: discord.Interaction) -> None:
-        bot: discord.Client = interaction.client
-        sub_store = SubscriptionStore(bot.db)  # type: ignore[attr-defined]
-        tracked_store = TrackedStore(bot.db)  # type: ignore[attr-defined]
+        bot: Any = interaction.client
+        sub_store = SubscriptionStore(bot.db)
+        tracked_store = TrackedStore(bot.db)
 
-        tracked = await tracked_store.find(self._website_key, self._url_name)
+        # Tracking in DMs is a personal subscription (guild_id 0) that anyone may start.
+        guild_id = interaction.guild.id if interaction.guild is not None else 0
+        website_key, url_name = self._website_key, self._url_name
+        if guild_id:
+            tracked = await tracked_store.find_in_guild(guild_id, website_key, url_name)
+            member = resolve_member(interaction)
+            # The same people who may use /track new.
+            can_track = member is not None and member.guild_permissions.manage_roles
+        else:
+            mine = await sub_store.is_subscribed(interaction.user.id, 0, website_key, url_name)
+            tracked = await tracked_store.find(website_key, url_name) if mine else None
+            can_track = True
+        if tracked is None and can_track:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            saved = await bot.get_cog("Tracking").track_series(
+                interaction, website_key, self._series_url or url_name
+            )
+            if saved is None:
+                return
+            website_key, url_name = saved
+        if tracked is None:
+            tracked = await tracked_store.find(website_key, url_name)
         if tracked is None:
             await interaction.response.send_message(
-                "This series isn't tracked yet. Use `/track new` in our DMs, "
-                "or ask a server admin to track it.",
+                "This series isn't tracked on this website yet. "
+                "Use this button in our DMs, or ask someone who can manage roles to track it.",
                 ephemeral=True,
             )
             return
 
+        reply = (
+            interaction.followup.send
+            if interaction.response.is_done()
+            else interaction.response.send_message
+        )
         try:
-            await sub_store.subscribe(
-                interaction.user.id,
-                interaction.guild.id if interaction.guild is not None else 0,
-                self._website_key,
-                self._url_name,
-            )
+            await sub_store.subscribe(interaction.user.id, guild_id, website_key, url_name)
         except Exception:
-            _log.exception(
-                "subscribe button failed for %s:%s",
-                self._website_key,
-                self._url_name,
-            )
-            await interaction.response.send_message(
-                "Failed to subscribe — please try again.", ephemeral=True
-            )
+            _log.exception("subscribe button failed for %s:%s", website_key, url_name)
+            await reply("Failed to subscribe — please try again.", ephemeral=True)
             return
 
         link = (
@@ -111,7 +129,7 @@ class SeriesActionRow(discord.ui.ActionRow):
             if tracked.series_url
             else f"**{tracked.title}**"
         )
-        await interaction.response.send_message(
+        await reply(
             f"{emojis.CHECK} Subscribed to {link}! You'll get a DM when new chapters drop.",
             ephemeral=True,
         )
@@ -158,11 +176,9 @@ class SeriesActionRow(discord.ui.ActionRow):
         )
 
     async def _on_more_info(self, interaction: discord.Interaction) -> None:
-        url = self._series_url or self._url_name
-        await interaction.response.send_message(
-            f"Run `/info series:{url}` for the full details.",
-            ephemeral=True,
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        catalog: Any = interaction.client.get_cog("Catalog")  # type: ignore[attr-defined]
+        await catalog.show_info(interaction, self._website_key, self._series_url or self._url_name)
 
 
 def _chapter_label(ch: object) -> str:
