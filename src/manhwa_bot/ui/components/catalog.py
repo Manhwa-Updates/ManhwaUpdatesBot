@@ -113,6 +113,7 @@ def build_catalog_view(
     searching: list[str] | None = None,
     asked_website: str | None = None,
     tracked: list[TrackedCopy],
+    in_dms: bool = False,
     other_series: list[dict],
     on_website: ChoiceHandler,
     on_series: ChoiceHandler,
@@ -138,11 +139,12 @@ def build_catalog_view(
             discord.ui.TextDisplay(safe_truncate(str(series["description"]), _SYNOPSIS_MAX))
         )
     container.add_item(small_separator())
+    place, others = ("your DMs", "servers") if in_dms else ("this server", "other servers")
     notes = [
         f"{emojis.CHECK} **{label}** on {', '.join(link(copy.as_result()) for copy in copies)}"
         for label, copies in (
-            ("Already tracked in this server", [copy for copy in tracked if copy.here]),
-            ("Already tracked in other servers", [copy for copy in tracked if not copy.here]),
+            (f"Already tracked in {place}", [copy for copy in tracked if copy.here]),
+            (f"Already tracked in {others}", [copy for copy in tracked if not copy.here]),
         )
         if copies
     ]
@@ -188,9 +190,9 @@ def build_catalog_view(
                 label=safe_truncate(_website_name(key, websites), 100),
                 value=key,
                 default=key == chosen,
-                description="Tracked in this server"
+                description=f"Tracked in {place}"
                 if key in here
-                else "Tracked in other servers"
+                else f"Tracked in {others}"
                 if key in elsewhere
                 else None,
             )

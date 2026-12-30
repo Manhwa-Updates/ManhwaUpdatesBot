@@ -9,7 +9,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import autocomplete
-from ..checks import has_premium
 from ..db.guild_settings import GuildSettingsStore
 from ..db.subscriptions import SubscriptionStore
 from ..db.tracked import TrackedStore
@@ -93,7 +92,7 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
 
     subscribe = app_commands.Group(
         name="subscribe",
-        description="Subscribe to a manga to get notifications.",
+        description="Get a DM when a manga you're subscribed to has a new release.",
         guild_only=False,
     )
 
@@ -137,14 +136,13 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
 
     @subscribe.command(
         name="new",
-        description="Subscribe to a tracked manga to get new release notifications.",
+        description="Subscribe to a tracked manga to get a DM for each new release.",
     )
     @app_commands.describe(
         manga_id="The name of the tracked manga you want to subscribe to.",
     )
     @app_commands.autocomplete(manga_id=autocomplete.tracked_manga_in_guild_with_all)
     @app_commands.rename(manga_id="manga")
-    @has_premium(dm_only=True)
     async def subscribe_new(
         self,
         interaction: discord.Interaction,
@@ -152,7 +150,16 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
-        guild_id = interaction.guild_id or 0
+        if interaction.guild_id is None:
+            await interaction.followup.send(
+                view=build_error_view(
+                    "In DMs, use `/track new` instead. It also sends you a DM for each new release.",
+                    bot=self.bot,
+                ),
+                ephemeral=True,
+            )
+            return
+        guild_id = interaction.guild_id
 
         if manga_id == "*":
             await self._handle_assign_default_role(interaction, guild_id)
@@ -314,13 +321,14 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
 
     # -- /subscribe delete ---------------------------------------------------------
 
-    @subscribe.command(name="delete", description="Unsubscribe from a currently subscribed manga.")
+    @subscribe.command(
+        name="delete", description="Unsubscribe from a manga to stop getting DMs for its releases."
+    )
     @app_commands.describe(
         manga_id="The name of the manga.",
     )
     @app_commands.autocomplete(manga_id=autocomplete.user_subscribed_manga_with_all)
     @app_commands.rename(manga_id="manga")
-    @has_premium(dm_only=True)
     async def subscribe_delete(
         self,
         interaction: discord.Interaction,
@@ -602,12 +610,13 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
 
     # -- /subscribe list ---------------------------------------------------------
 
-    @subscribe.command(name="list", description="List all the manga you're subscribed to.")
+    @subscribe.command(
+        name="list", description="List the manga you're subscribed to and get release DMs for."
+    )
     @app_commands.describe(
         _global="Whether to show your subscriptions in all servers.",
     )
     @app_commands.rename(_global="global")
-    @has_premium(dm_only=True)
     async def subscribe_list(
         self,
         interaction: discord.Interaction,

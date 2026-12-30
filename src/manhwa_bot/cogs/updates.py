@@ -544,8 +544,6 @@ class UpdatesCog(commands.Cog, name="Updates"):
                 dm_settings = await self._dm_settings.get(user_id)
                 if dm_settings is not None and not dm_settings.notifications_enabled:
                     return False
-                if not await self._user_has_premium(user_id):
-                    return False
                 user = await self.bot.fetch_user(user_id)
                 spoiler = should_spoiler(
                     payload.get("is_nsfw"),
@@ -682,21 +680,6 @@ class UpdatesCog(commands.Cog, name="Updates"):
             return False
         return True
 
-    async def _user_has_premium(self, user_id: int) -> bool:
-        """DM notifications are a premium perk — re-check on every delivery.
-
-        ``/subscribe`` gates on premium at subscribe time, but premium can
-        lapse afterwards; this keeps DMs flowing only while the user is still
-        premium. When the premium subsystem is disabled, ``is_premium`` returns
-        ``True`` so behaviour is unchanged.
-        """
-        try:
-            ok, _ = await self.bot.premium.is_premium(user_id=user_id, guild_id=None, dm_only=True)
-        except Exception:
-            _log.exception("premium check failed for user %s; skipping DM", user_id)
-            return False
-        return ok
-
     @staticmethod
     def _compose_ping(guild: discord.Guild | None, row: Any, settings: Any) -> str:
         """Build the role-mention prefix, verifying the roles still exist.
@@ -739,8 +722,6 @@ class UpdatesCog(commands.Cog, name="Updates"):
             try:
                 dm_settings = await self._dm_settings.get(user_id)
                 if dm_settings is not None and not dm_settings.notifications_enabled:
-                    return False
-                if not await self._user_has_premium(user_id):
                     return False
                 eligible = [
                     payload

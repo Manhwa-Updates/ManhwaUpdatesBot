@@ -232,6 +232,19 @@ def test_a_series_tracked_here_is_named_and_used_first() -> None:
     assert options["flame"] is None
 
 
+def test_in_dms_the_result_speaks_of_your_dms() -> None:
+    async def run() -> None:
+        interaction = _interaction()
+        interaction.guild_id = None
+        crawler = _Crawler(catalog_search={"results": [SERIES]}, catalog_find=FOUND)
+        cog = _cog(crawler, [_tracked("comix"), _tracked("asura", here=False)])
+        await CatalogCog.search.callback(cog, interaction, "deadbeat", None)
+        assert "**Already tracked in your DMs** on [Comix]" in _text(_view(interaction))
+        assert "**Already tracked in servers** on [Asura Scans]" in _text(_view(interaction))
+
+    asyncio.run(run())
+
+
 def test_tracked_copies_are_known_by_other_titles_and_by_address() -> None:
     found = {**FOUND, "series": {**SERIES, "alternate_titles": ["Idle Lord"]}}
     crawler = _Crawler(catalog_search={"results": [SERIES]}, catalog_find=found)

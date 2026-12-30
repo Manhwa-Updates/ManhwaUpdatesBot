@@ -149,6 +149,7 @@ class CatalogSearch:
                 searching=searching,
                 asked_website=website_key,
                 tracked=tracked,
+                in_dms=interaction.guild_id is None,
                 other_series=[
                     item for item in self._results if item["catalog_id"] != series["catalog_id"]
                 ],

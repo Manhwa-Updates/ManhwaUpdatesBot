@@ -692,8 +692,8 @@ def test_dm_disabled_user_is_skipped() -> None:
     asyncio.run(_run())
 
 
-def test_non_premium_subscriber_is_skipped_for_dm() -> None:
-    """DMs only go to currently-premium subscribers; the channel still posts."""
+def test_non_premium_subscriber_gets_a_dm() -> None:
+    """Release DMs are free for every subscriber."""
 
     async def _run() -> None:
         bot, cog, tmp = await _setup()
@@ -713,10 +713,8 @@ def test_non_premium_subscriber_is_skipped_for_dm() -> None:
 
             await cog.dispatch(_payload())
 
-            # Channel notification still fires; the DM is suppressed.
             assert channel.send.await_count == 1
-            assert user.send.await_count == 0
-            assert bot.fetch_user.await_count == 0
+            assert user.send.await_count == 1
         finally:
             await bot.db.close()
             tmp.cleanup()

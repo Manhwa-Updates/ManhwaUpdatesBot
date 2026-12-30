@@ -187,17 +187,70 @@ class TrackedStore:
     async def remove_from_guild(
         self, guild_id: int, website_key: str, url_name: str
     ) -> tuple[bool, int]:
-        """Delete a guild's tracking row and return (was_last_guild, remaining_count)."""
+        """Delete a guild's tracking row and return (was_last_tracker, remaining_count)."""
         await self._pool.execute(
             "DELETE FROM tracked_in_guild WHERE guild_id = ? AND website_key = ? AND url_name = ?",
             (guild_id, website_key, url_name),
         )
+        return await self._remaining_trackers(website_key, url_name)
+
+    async def _remaining_trackers(self, website_key: str, url_name: str) -> tuple[bool, int]:
+        """Count the servers and DM readers still tracking a series: (none_left, count)."""
         row = await self._pool.fetchone(
-            "SELECT COUNT(*) AS cnt FROM tracked_in_guild WHERE website_key = ? AND url_name = ?",
+            """
+            SELECT
+              (SELECT COUNT(*) FROM tracked_in_guild WHERE website_key = ?1 AND url_name = ?2)
+              + (SELECT COUNT(*) FROM subscriptions
+                 WHERE website_key = ?1 AND url_name = ?2 AND guild_id = 0) AS cnt
+            """,
             (website_key, url_name),
         )
         remaining = row["cnt"] if row else 0
         return (remaining == 0, remaining)
+
+    # Tracking in DMs is a personal subscription (guild_id 0), shared with the Tracker website.
+
+    async def add_to_dm(self, user_id: int, website_key: str, url_name: str) -> None:
+        await self._pool.execute(
+            """
+            INSERT OR IGNORE INTO subscriptions (user_id, guild_id, website_key, url_name)
+            VALUES (?, 0, ?, ?)
+            """,
+            (user_id, website_key, url_name),
+        )
+
+    async def remove_from_dm(
+        self, user_id: int, website_key: str, url_name: str
+    ) -> tuple[bool, int]:
+        """Stop tracking in a reader's DMs and return (was_last_tracker, remaining_count)."""
+        await self._pool.execute(
+            """
+            DELETE FROM subscriptions
+            WHERE user_id = ? AND guild_id = 0 AND website_key = ? AND url_name = ?
+            """,
+            (user_id, website_key, url_name),
+        )
+        return await self._remaining_trackers(website_key, url_name)
+
+    async def list_for_dm(self, user_id: int) -> list[TrackedSeries]:
+        """List what a reader tracks in DMs, even if the series' own row has been lost."""
+        rows = await self._pool.fetchall(
+            """
+            SELECT s.website_key, s.url_name,
+                   COALESCE(ts.series_url, '') AS series_url,
+                   COALESCE(ts.title, s.url_name) AS title,
+                   COALESCE(ts.added_at, s.subscribed_at) AS added_at,
+                   ts.cover_url, ts.status, ts.last_chapter_text, ts.last_chapter_url,
+                   ts.last_chapter_at, ts.is_nsfw
+            FROM subscriptions s
+            LEFT JOIN tracked_series ts
+              ON ts.website_key = s.website_key AND ts.url_name = s.url_name
+            WHERE s.user_id = ? AND s.guild_id = 0
+            ORDER BY title
+            """,
+            (user_id,),
+        )
+        return [_row_to_tracked(row) for row in rows]
 
     async def delete_series(self, website_key: str, url_name: str) -> None:
         await self._pool.execute(
@@ -258,16 +311,26 @@ class TrackedStore:
         )
         return _row_to_tracked(row) if row else None
 
-    async def list_all_tracked(self, guild_id: int | None) -> list[tuple[TrackedSeries, bool]]:
-        """Every series that servers track, and whether ``guild_id`` is one of those servers."""
+    async def list_all_tracked(
+        self, guild_id: int | None, user_id: int
+    ) -> list[tuple[TrackedSeries, bool]]:
+        """Every series that servers track, and whether it is tracked here.
+
+        Here is ``guild_id`` or, when that is None, the reader's DMs.
+        """
         rows = await self._pool.fetchall(
             """
-            SELECT ts.*, MAX(tig.guild_id = ?) AS tracked_here
-            FROM tracked_in_guild tig
+            SELECT ts.*, MAX(t.here) AS tracked_here
+            FROM (
+              SELECT website_key, url_name, guild_id = ?1 AS here FROM tracked_in_guild
+              UNION ALL
+              SELECT website_key, url_name, 1 FROM subscriptions
+              WHERE ?1 = 0 AND guild_id = 0 AND user_id = ?2
+            ) t
             JOIN tracked_series ts USING (website_key, url_name)
             GROUP BY ts.website_key, ts.url_name
             """,
-            (guild_id or 0,),
+            (guild_id or 0, user_id),
         )
         return [(_row_to_tracked(row), bool(row["tracked_here"])) for row in rows]
 

@@ -215,7 +215,9 @@ class CatalogCog(commands.Cog, name="Catalog"):
             query,
             search_websites=search_websites,
             load_websites=lambda: _get_websites_lookup(self.bot),
-            load_tracked=lambda: self._tracked.list_all_tracked(interaction.guild_id),
+            load_tracked=lambda: self._tracked.list_all_tracked(
+                interaction.guild_id, interaction.user.id
+            ),
         )
         await catalog.run(interaction, request_id=uuid.uuid4().hex)
 

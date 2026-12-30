@@ -137,8 +137,8 @@ def test_track_remove_url_resolves_to_the_tracked_series_identifier() -> None:
                 cog = TrackingCog(bot)  # type: ignore[arg-type]
 
                 resolved = await cog._resolve_tracked_remove_input(
-                    guild_id=100,
-                    manga_id="https://www.toongod.org/webtoon/someone-stop-her-uncensored/",
+                    SimpleNamespace(guild_id=100),
+                    "https://www.toongod.org/webtoon/someone-stop-her-uncensored/",
                 )
 
                 assert resolved is not None
