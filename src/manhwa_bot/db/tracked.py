@@ -258,6 +258,19 @@ class TrackedStore:
         )
         return _row_to_tracked(row) if row else None
 
+    async def list_all_tracked(self, guild_id: int | None) -> list[tuple[TrackedSeries, bool]]:
+        """Every series that servers track, and whether ``guild_id`` is one of those servers."""
+        rows = await self._pool.fetchall(
+            """
+            SELECT ts.*, MAX(tig.guild_id = ?) AS tracked_here
+            FROM tracked_in_guild tig
+            JOIN tracked_series ts USING (website_key, url_name)
+            GROUP BY ts.website_key, ts.url_name
+            """,
+            (guild_id or 0,),
+        )
+        return [(_row_to_tracked(row), bool(row["tracked_here"])) for row in rows]
+
     async def list_guilds_tracking(
         self, website_key: str, url_name: str
     ) -> list[GuildTrackedSeries]:

@@ -140,7 +140,19 @@ class TrackingCog(commands.Cog, name="Tracking"):
             )
             return
 
-        website_key, series_url = parsed
+        await self.track_series(interaction, *parsed, ping_role)
+
+    async def track_series(
+        self,
+        interaction: discord.Interaction,
+        website_key: str,
+        series_url: str,
+        ping_role: discord.Role | None = None,
+    ) -> tuple[str, str] | None:
+        """Track a series here, reporting on a deferred interaction.
+
+        Returns its ``(website_key, url_name)``, or None if it isn't tracked.
+        """
         guild_id = interaction.guild_id  # type: ignore[union-attr]
 
         if interaction.guild is not None:
@@ -156,7 +168,7 @@ class TrackingCog(commands.Cog, name="Tracking"):
                     ),
                     ephemeral=True,
                 )
-                return
+                return None
         else:
             channel = None
 
@@ -204,12 +216,12 @@ class TrackingCog(commands.Cog, name="Tracking"):
             terminal_started = True
             progress.add(friendly, severity="error")
             await try_terminal_edit(build_error_view(friendly, source=SOURCE_CRAWLER, bot=self.bot))
-            return
+            return None
         except (RequestTimeout, Disconnected) as exc:
             terminal_started = True
             progress.add(str(exc), severity="error")
             await try_terminal_edit(build_error_view(str(exc), source=SOURCE_CRAWLER, bot=self.bot))
-            return
+            return None
 
         try:
             website_key = data["website_key"]
@@ -270,7 +282,7 @@ class TrackingCog(commands.Cog, name="Tracking"):
                 )
                 terminal_started = True
                 await try_terminal_edit(view)
-                return
+                return None
             # Auto-create a ping role when the server opted in and the user
             # didn't supply one (settings → "Auto-Create Role").
             auto_role_warning: str | None = None
@@ -306,12 +318,14 @@ class TrackingCog(commands.Cog, name="Tracking"):
             )
             terminal_started = True
             await try_terminal_edit(view)
+            return website_key, url_name
         except Exception as exc:
             _log.exception("track_new post-crawler success path failed")
             terminal_started = True
             message = f"Failed to finish tracking setup after crawler completed: {exc}"
             progress.add(message, severity="error")
             await try_terminal_edit(build_error_view(message, bot=self.bot))
+            return None
 
     async def _resolve_notifications_channel(
         self, guild: discord.Guild, website_key: str

@@ -215,6 +215,7 @@ class CatalogCog(commands.Cog, name="Catalog"):
             query,
             search_websites=search_websites,
             load_websites=lambda: _get_websites_lookup(self.bot),
+            load_tracked=lambda: self._tracked.list_all_tracked(interaction.guild_id),
         )
         await catalog.run(interaction, request_id=uuid.uuid4().hex)
 
@@ -360,8 +361,12 @@ class CatalogCog(commands.Cog, name="Catalog"):
             )
             return
 
-        website_key, identifier = resolved
+        await self.show_info(interaction, *resolved)
 
+    async def show_info(
+        self, interaction: discord.Interaction, website_key: str, identifier: str
+    ) -> None:
+        """Show a series' details on a deferred interaction."""
         request_id = uuid.uuid4().hex
         progress = ProgressLayoutState(command_name="/info", request_id=request_id, bot=self.bot)
         progress.add("Sent request to crawler.")
