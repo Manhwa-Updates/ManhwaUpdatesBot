@@ -52,13 +52,16 @@ async def _add_role_safe(
 
 
 async def _remove_role_safe(
-    interaction: discord.Interaction, role: discord.Role
+    interaction: discord.Interaction,
+    role: discord.Role,
+    *,
+    member: discord.Member | None = None,
 ) -> discord.Role | None:
     """Remove *role* from the invoker. Returns the role on success, ``None`` on failure.
 
     Treats "user doesn't have the role" as success.
     """
-    member = interaction.user
+    member = member or interaction.user
     if not isinstance(member, discord.Member):
         return None
     if role not in member.roles:
@@ -101,6 +104,34 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
     async def _user_subscription_pairs(self, user_id: int, guild_id: int) -> list[tuple[str, str]]:
         rows = await self._subs.list_for_user(user_id, guild_id=guild_id, limit=2000)
         return [(row["website_key"], row["url_name"]) for row in rows]
+
+    async def _subscription_display_title(self, row: dict) -> str:
+        """Use the crawler's canonical title when the stored title is only a URL slug."""
+        title = str(row.get("title") or "").strip()
+        url_name = str(row.get("url_name") or "").strip()
+        if title and title.casefold() != url_name.casefold():
+            return title
+        if not url_name:
+            return "Unknown"
+
+        try:
+            series_data = await self.bot.crawler.request(  # type: ignore[attr-defined]
+                "info",
+                website_key=str(row.get("website_key") or ""),
+                url_name=url_name,
+            )
+            canonical_title = str(series_data.get("title") or "").strip()
+            if canonical_title and canonical_title.casefold() != url_name.casefold():
+                return canonical_title
+        except Exception:
+            _log.debug(
+                "could not resolve canonical title for subscription %s:%s",
+                row.get("website_key"),
+                url_name,
+                exc_info=True,
+            )
+
+        return url_name.replace("-", " ").replace("_", " ").title()
 
     # -- /subscribe new ---------------------------------------------------------
 
@@ -300,20 +331,62 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
         guild_id = interaction.guild_id or 0
 
         if manga_id == "*":
+            if interaction.guild_id is None:
+                await interaction.followup.send(
+                    view=build_error_view(
+                        "Choose a series in DMs. Use a server to unsubscribe from all there.",
+                        bot=self.bot,
+                    ),
+                    ephemeral=True,
+                )
+                return
             await self._handle_unsubscribe_all(interaction, guild_id)
             return
 
-        parsed = await autocomplete.resolve_series_value_async(
-            manga_id, lambda: self._user_subscription_pairs(interaction.user.id, guild_id)
-        )
-        if parsed is None:
-            await interaction.followup.send(
-                view=build_error_view("Invalid manga ID format.", bot=self.bot),
-                ephemeral=True,
+        selected_subscription: dict | None = None
+        if interaction.guild_id is None:
+            subscriptions = await self._subs.list_for_user(
+                interaction.user.id, guild_id=None, limit=2000
             )
-            return
-
-        website_key, url_name = parsed
+            selected_subscription = next(
+                (
+                    row
+                    for row in subscriptions
+                    if autocomplete.dm_subscription_choice_value(
+                        int(row["guild_id"]), row["website_key"], row["url_name"]
+                    )
+                    == manga_id
+                    or (
+                        int(row["guild_id"]) == 0
+                        and autocomplete.series_choice_value(row["website_key"], row["url_name"])
+                        == manga_id
+                    )
+                ),
+                None,
+            )
+            if selected_subscription is None:
+                await interaction.followup.send(
+                    view=build_error_view(
+                        "Select a subscription from autocomplete to choose its server.",
+                        bot=self.bot,
+                    ),
+                    ephemeral=True,
+                )
+                return
+            guild_id = int(selected_subscription["guild_id"])
+            website_key = selected_subscription["website_key"]
+            url_name = selected_subscription["url_name"]
+        else:
+            parsed = await autocomplete.resolve_series_value_async(
+                manga_id, lambda: self._user_subscription_pairs(interaction.user.id, guild_id)
+            )
+            if parsed is None:
+                await interaction.followup.send(
+                    view=build_error_view("Invalid manga ID format.", bot=self.bot),
+                    ephemeral=True,
+                )
+                return
+            website_key, url_name = parsed
 
         is_sub = await self._subs.is_subscribed(
             interaction.user.id, guild_id, website_key, url_name
@@ -329,6 +402,8 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
         title = (
             series_match.title
             if series_match
+            else await self._subscription_display_title(selected_subscription)
+            if selected_subscription is not None
             else url_name.replace("-", " ").replace("_", " ").title()
         )
         try:
@@ -358,17 +433,41 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
     ) -> discord.Role | None:
         """Remove the configured role before deleting the retryable subscription."""
         removed_role = None
-        if guild_id and interaction.guild is not None:
-            tracked = await self._tracked.find_in_guild(guild_id, website_key, url_name)
-            if tracked is not None and tracked.ping_role_id is not None:
-                role = interaction.guild.get_role(tracked.ping_role_id)
-                if role is not None:
-                    removed_role = await _remove_role_safe(interaction, role)
-                    if removed_role is None:
-                        raise RuntimeError(
-                            f"I couldn't remove {role.mention} — check my permissions and role "
-                            "order, then try again. Your subscription has been kept for retry."
+        if guild_id:
+            guild = (
+                interaction.guild
+                if interaction.guild is not None and interaction.guild.id == guild_id
+                else self.bot.get_guild(guild_id)
+            )
+            if guild is not None:
+                tracked = await self._tracked.find_in_guild(guild_id, website_key, url_name)
+                if tracked is not None and tracked.ping_role_id is not None:
+                    role = guild.get_role(tracked.ping_role_id)
+                    if role is not None:
+                        member = (
+                            interaction.user
+                            if isinstance(interaction.user, discord.Member)
+                            and interaction.guild_id == guild_id
+                            else guild.get_member(interaction.user.id)
                         )
+                        if member is None:
+                            try:
+                                member = await guild.fetch_member(interaction.user.id)
+                            except discord.NotFound:
+                                member = None
+                            except (discord.Forbidden, discord.HTTPException) as exc:
+                                raise RuntimeError(
+                                    "I couldn't check your server role. Your subscription has "
+                                    "been kept for retry."
+                                ) from exc
+                        if member is not None:
+                            removed_role = await _remove_role_safe(interaction, role, member=member)
+                            if removed_role is None:
+                                raise RuntimeError(
+                                    f"I couldn't remove {role.mention} — check my permissions "
+                                    "and role order, then try again. Your subscription has been "
+                                    "kept for retry."
+                                )
         await self._subs.unsubscribe(interaction.user.id, guild_id, website_key, url_name)
         return removed_role
 
@@ -521,20 +620,22 @@ class SubscriptionsCog(commands.Cog, name="Subscriptions"):
         try:
             subs = await self._subs.list_for_user(interaction.user.id, guild_id=guild_id, limit=500)
 
-            # build_grouped_list_views groups by scanlator and sorts by title.
-            items = [
-                {
-                    "title": s.get("title") or s.get("url_name") or "Unknown",
-                    "url": s.get("series_url") or "",
-                    "website_key": s.get("website_key") or "",
-                    "last_chapter": (
-                        f"Last read: {s['last_read_chapter']}"
-                        if s.get("last_read_chapter")
-                        else None
-                    ),
-                }
-                for s in subs
-            ]
+            # A few legacy rows have no tracked-series title and only retain the URL slug.
+            # Resolve those through the crawler before rendering the grouped list.
+            items = []
+            for sub in subs:
+                items.append(
+                    {
+                        "title": await self._subscription_display_title(sub),
+                        "url": sub.get("series_url") or "",
+                        "website_key": sub.get("website_key") or "",
+                        "last_chapter": (
+                            f"Last read: {sub['last_read_chapter']}"
+                            if sub.get("last_read_chapter")
+                            else None
+                        ),
+                    }
+                )
             count = len(items)
             title_prefix = "Your (Global) Subscriptions" if _global else "Your Subscriptions"
             pages = build_grouped_list_views(

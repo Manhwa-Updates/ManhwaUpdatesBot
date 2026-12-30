@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import discord
 
 from .. import emojis
@@ -83,19 +85,26 @@ def build_diagnostic_pages(
 def build_g_update_view(
     *,
     message: str,
+    gallery_items: Sequence[discord.MediaGalleryItem] = (),
+    file_items: Sequence[discord.ui.File] = (),
     bot: discord.Client | None = None,
 ) -> discord.ui.LayoutView:
-    body = (
-        f"{message}\n\n*If you have any questions, please join the support server "
-        "and ping the maintainers.*"
+    support = (
+        "*If you have any questions, please join the support server and ping the maintainers.*"
     )
     container = discord.ui.Container(
         discord.ui.TextDisplay(f"## {emojis.WARNING}  Important Update"),
         small_separator(),
-        discord.ui.TextDisplay(body),
-        small_separator(),
-        footer_section(bot, extra="Sent by the bot owner"),
     )
+    if message:
+        container.add_item(discord.ui.TextDisplay(message))
+    if gallery_items:
+        container.add_item(discord.ui.MediaGallery(*gallery_items))
+    for file_item in file_items:
+        container.add_item(file_item)
+    container.add_item(discord.ui.TextDisplay(support))
+    container.add_item(small_separator())
+    container.add_item(footer_section(bot, extra="Sent by the bot owner"))
     view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
     view.add_item(container)
     return view

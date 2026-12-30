@@ -6,8 +6,14 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import discord
+import pytest
+
+from manhwa_bot.cogs import catalog as catalog_module
 from manhwa_bot.cogs import tracking as tracking_module
+from manhwa_bot.cogs.catalog import CatalogCog
 from manhwa_bot.cogs.tracking import TrackingCog
+from manhwa_bot.notification_cover_relay import CoverAttachmentAsset
 
 
 def _series_payload(*, terminal: bool) -> dict:
@@ -73,7 +79,7 @@ def _interaction() -> SimpleNamespace:
 
 def _cog(payload: dict) -> tuple[TrackingCog, _Crawler]:
     crawler = _Crawler(payload)
-    bot = SimpleNamespace(db=SimpleNamespace(), crawler=crawler)
+    bot = SimpleNamespace(db=SimpleNamespace(), crawler=crawler, cover_relay=AsyncMock())
     cog = TrackingCog(bot)  # type: ignore[arg-type]
     cog._tracked = SimpleNamespace(
         upsert_series=AsyncMock(),
@@ -84,6 +90,72 @@ def _cog(payload: dict) -> tuple[TrackingCog, _Crawler]:
     )
     cog._resolve_notifications_channel = AsyncMock(return_value=object())  # type: ignore[method-assign]
     return cog, crawler
+
+
+_COVER = "https://i.ibb.co/N6fqnLKr/cover.jpg"
+_URL = "https://comix.li/title/qwl1-all-hail-the-sect-leader"
+_ASSET = CoverAttachmentAsset(data=b"jpeg bytes", filename="comix-cover.jpg")
+
+
+def _gallery_item(view):
+    return next(i for i in view.walk_children() if isinstance(i, discord.ui.MediaGallery)).items[0]
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_comix_track_attaches_cover_but_stores_remote_url(monkeypatch, terminal):
+    payload = _series_payload(terminal=terminal)
+    payload.update(website_key="comix", series_url=_URL, url_name="all-hail-the-sect-leader")
+    payload["series"].update(title="All Hail the Sect Leader", cover_url=_COVER, is_nsfw=True)
+    cog, _ = _cog(payload)
+    cog.bot.cover_relay.prepare.return_value = _ASSET
+    cog._resolve_notifications_channel.return_value = SimpleNamespace(mention="#updates")
+    interaction = _interaction()
+    monkeypatch.setattr(
+        tracking_module, "_resolve_track_input", AsyncMock(return_value=("comix", _URL))
+    )
+
+    asyncio.run(TrackingCog.track_new.callback(cog, interaction, _URL, None))
+
+    cog._tracked.upsert_series.assert_awaited_once()
+    assert cog._tracked.upsert_series.await_args.kwargs["cover_url"] == _COVER
+    edit = interaction.edit_original_response.await_args.kwargs
+    item = _gallery_item(edit["view"])
+    assert item.media.url == _ASSET.uri
+    assert item.spoiler
+    assert edit["attachments"][0].filename == _ASSET.filename
+    cog.bot.cover_relay.prepare.assert_awaited_once_with(
+        website_key="comix", cover_url=_COVER, timeout_seconds=12.0
+    )
+
+
+@pytest.mark.parametrize("failure", [None, "download", "upload"])
+def test_comix_info_uses_attachment_with_remote_fallback(monkeypatch, failure):
+    data = {
+        "title": "All Hail the Sect Leader",
+        "url_name": "all-hail-the-sect-leader",
+        "cover_url": _COVER,
+    }
+    cog, _ = _cog(data)
+    cog.bot.cover_relay.prepare.return_value = None if failure == "download" else _ASSET
+    monkeypatch.setattr(catalog_module, "_get_websites_lookup", AsyncMock(return_value={}))
+    interaction = _interaction()
+    interaction.user = SimpleNamespace(id=1)
+    edits = []
+
+    async def edit(*, view, attachments=None):
+        edits.append((_gallery_item(view).media.url, [f.filename for f in attachments or []]))
+        if failure == "upload" and attachments:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Attach Files")
+
+    interaction.followup.send.return_value = SimpleNamespace(edit=edit)
+    asyncio.run(CatalogCog.info.callback(CatalogCog(cog.bot), interaction, f"comix|{_URL}"))
+
+    attached = (_ASSET.uri, [_ASSET.filename])
+    remote = (_COVER, [])
+    assert edits == {None: [attached], "download": [remote], "upload": [attached, remote]}[failure]
+    cog.bot.cover_relay.prepare.assert_awaited_once_with(
+        website_key="comix", cover_url=_COVER, timeout_seconds=12.0
+    )
 
 
 def test_track_new_uses_seed_result_without_immediate_check(

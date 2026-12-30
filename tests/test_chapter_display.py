@@ -226,6 +226,7 @@ def test_info_command_renders_dedicated_chapter_urls_when_info_payload_lacks_url
         bot = SimpleNamespace(
             db=None,
             crawler=crawler,
+            cover_relay=None,
             websites_cache=FakeCache(),
             config=SimpleNamespace(supported_websites_cache=SimpleNamespace(ttl_seconds=60)),
         )

@@ -783,3 +783,34 @@ def test_user_bookmark_chapters_resolves_tokenized_series_value() -> None:
                 await pool.close()
 
     asyncio.run(_run())
+
+
+def test_dm_subscription_choices_include_server_scoped_rows(tmp_path: Path) -> None:
+    async def run() -> None:
+        pool = await DbPool.open(str(tmp_path / "test.db"))
+        await apply_pending(pool)
+        try:
+            store = SubscriptionStore(pool)
+            await store.subscribe(200, 100, "asura", "absolute-necromancer-123")
+            await store.subscribe(200, 101, "asura", "absolute-necromancer-123")
+            bot = SimpleNamespace(
+                db=pool,
+                get_guild=lambda guild_id: SimpleNamespace(
+                    name={100: "Alpha Server", 101: "Beta Server"}[guild_id]
+                ),
+            )
+            interaction = SimpleNamespace(
+                client=bot, guild=None, guild_id=None, user=SimpleNamespace(id=200)
+            )
+
+            choices = await autocomplete.user_subscribed_manga_with_all(interaction, "")
+
+            assert len(choices) == 2
+            assert any("Alpha Server" in choice.name for choice in choices)
+            assert any("Beta Server" in choice.name for choice in choices)
+            assert all(choice.value != "*" for choice in choices)
+            assert len({choice.value for choice in choices}) == 2
+        finally:
+            await pool.close()
+
+    asyncio.run(run())

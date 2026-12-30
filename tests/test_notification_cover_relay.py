@@ -71,9 +71,11 @@ class _Session:
     def __init__(self, responses: list[_Response] | None = None) -> None:
         self.responses = list(responses or [])
         self.requests: list[tuple[str, bool]] = []
+        self.timeouts: list[float] = []
         self.closed = False
 
-    def get(self, url: str, *, allow_redirects: bool) -> _Response:
+    def get(self, url: str, *, allow_redirects: bool, timeout) -> _Response:
+        self.timeouts.append(timeout.total)
         self.requests.append((url, allow_redirects))
         if not self.responses:
             raise AssertionError("unexpected HTTP request")
@@ -211,6 +213,27 @@ def test_prepare_shares_one_inflight_download_for_the_same_url() -> None:
         assert len(session.requests) == 1
 
     asyncio.run(_run())
+
+
+def test_command_timeout_does_not_delay_notifications_or_split_the_cache():
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        session = _Session([_Response(content=_BlockingContent(started, release)), _Response()])
+        relay = NotificationCoverRelay(
+            _config(cover_attachment_timeout_seconds=1.5), session=session
+        )
+        url = "https://i.ibb.co/abc/cover.jpg"
+        notification = asyncio.create_task(relay.prepare(website_key="comix", cover_url=url))
+        await started.wait()
+        async with asyncio.timeout(1):
+            asset = await relay.prepare(website_key="comix", cover_url=url, timeout_seconds=12.0)
+        assert asset is not None
+        assert await relay.prepare(website_key="comix", cover_url=url) is asset
+        release.set()
+        assert await notification is not None
+        assert session.timeouts == [1.5, 12.0]
+
+    asyncio.run(run())
 
 
 def test_prepare_evicts_least_recently_used_entries_to_byte_limit() -> None:

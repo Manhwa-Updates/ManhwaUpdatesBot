@@ -30,7 +30,7 @@ from manhwa_bot.db.migrate import apply_pending
 from manhwa_bot.db.pool import DbPool
 from manhwa_bot.db.subscriptions import SubscriptionStore
 from manhwa_bot.db.tracked import TrackedStore
-from manhwa_bot.notification_cover_relay import CoverAttachmentAsset
+from manhwa_bot.notification_cover_relay import CoverAttachmentAsset, NotificationCoverRelay
 
 
 def _build_config(*, respect_paid_chapter: bool = True) -> AppConfig:
@@ -84,6 +84,7 @@ def _build_config(*, respect_paid_chapter: bool = True) -> AppConfig:
 class _BotStub:
     db: DbPool
     config: AppConfig
+    cover_relay: NotificationCoverRelay
     crawler: object  # unused in dispatch path
     get_channel: MagicMock
     fetch_channel: AsyncMock
@@ -163,9 +164,11 @@ async def _setup() -> tuple[_BotStub, UpdatesCog, tempfile.TemporaryDirectory]:
     tmp = tempfile.TemporaryDirectory()
     pool = await DbPool.open(str(Path(tmp.name) / "bot.db"))
     await apply_pending(pool)
+    config = _build_config()
     bot = _BotStub(
         db=pool,
-        config=_build_config(),
+        config=config,
+        cover_relay=NotificationCoverRelay(config.notifications),
         crawler=SimpleNamespace(),
         get_channel=MagicMock(),
         fetch_channel=AsyncMock(return_value=None),
@@ -174,6 +177,18 @@ async def _setup() -> tuple[_BotStub, UpdatesCog, tempfile.TemporaryDirectory]:
     )
     cog = UpdatesCog(bot)  # type: ignore[arg-type]
     return bot, cog, tmp
+
+
+def test_notification_consumer_shares_command_cover_cache():
+    async def run():
+        bot, cog, tmp = await _setup()
+        try:
+            assert cog._cover_relay is bot.cover_relay
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(run())
 
 
 async def _seed_tracked(

@@ -6,6 +6,7 @@ that replace the legacy ``SupportView`` and ``PatreonView`` classes.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 
 import discord
@@ -198,78 +199,73 @@ def build_stats_view(
     bot: discord.Client | None,
     website_health: list[dict] | None = None,
 ) -> discord.ui.LayoutView:
-    """V2 stats panel — v1-style columnar grid inside a teal Container.
-
-    The seven count metrics render inside a monospace code block so the columns
-    line up regardless of the client's font (Discord has no real table markup).
-    Uptime/Born can't live inside a code block — relative timestamps only render
-    outside one — so they sit on two lines below the grid.
-
-    ``website_health`` (optional) appends a compact "Website Health" block listing
-    the worst-offending sites by failure rate, for spotting a broken scraper.
-    """
-    metrics = [
-        ("Bookmarks", bookmarks_count),
-        ("Tracked", tracks_count),
-        ("Subscriptions", subs_count),
-        ("Manhwas", manhwa_count),
-        ("Websites", websites_count),
-        ("Servers", guilds_count),
-        ("Users", users_count),
-    ]
-    label_w = max(len(label) for label, _ in metrics)
-    value_w = max(len(f"{value:,}") for _, value in metrics)
-    cells = [f"{label:<{label_w}} {value:>{value_w},}" for label, value in metrics]
-    grid_rows = ["   ".join(cells[i : i + 3]) for i in range(0, len(cells), 3)]
-    grid = "```\n" + "\n".join(grid_rows) + "\n```"
-    timestamps = f"**⌛  Total Uptime:** <t:{start_unix}:R>\n**🐣  Born:** <t:{bot_created_unix}:R>"
-
+    """Show website health first, followed by bot and library statistics."""
     container = discord.ui.Container(
-        discord.ui.TextDisplay("## 📊  Manhwa Updates Bot Statistics"),
+        discord.ui.TextDisplay("## Manhwa Updates Bot"),
+        discord.ui.TextDisplay(_website_health_block(website_health)),
+        _website_status_link(),
         small_separator(),
-        discord.ui.TextDisplay(grid),
-        small_separator(),
-        discord.ui.TextDisplay(timestamps),
-        small_separator(),
+        discord.ui.TextDisplay(
+            f"**Library**\n{bookmarks_count:,} bookmarks · {tracks_count:,} tracked · "
+            f"{subs_count:,} subscriptions\n"
+            f"{manhwa_count:,} series · {websites_count:,} supported websites"
+        ),
+        discord.ui.TextDisplay(
+            f"**Bot**\n{guilds_count:,} servers · {users_count:,} users\n"
+            f"Started <t:{start_unix}:R> · Created <t:{bot_created_unix}:R>"
+        ),
     )
-
-    health_block = _website_health_block(website_health)
-    if health_block is not None:
-        container.add_item(discord.ui.TextDisplay(health_block))
-        container.add_item(small_separator())
-
-    container.add_item(footer_section(bot, extra="Stats"))
-
     view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
     view.add_item(container)
     return view
 
 
-def _website_health_block(rows: list[dict] | None, *, limit: int = 5) -> str | None:
-    """Compact 'worst offenders' table, or None when there's nothing useful.
+def _website_status_link() -> discord.ui.ActionRow:
+    return discord.ui.ActionRow(
+        discord.ui.Button(label="Full website status", url="https://status.mooshi.xyz/bot")
+    )
 
-    Only sites with failures are shown (a fully-healthy fleet adds no signal),
-    sorted by failure rate, capped to ``limit`` rows.
-    """
-    if not rows:
-        return None
-    offenders = [r for r in rows if int(r.get("failures") or 0) > 0]
-    if not offenders:
-        return None
-    offenders.sort(key=lambda r: float(r.get("fail_pct") or 0.0), reverse=True)
-    offenders = offenders[:limit]
 
-    key_w = max(len(str(r.get("website_key") or "")) for r in offenders)
-    cells = []
-    for r in offenders:
-        key = str(r.get("website_key") or "")
-        fail_pct = float(r.get("fail_pct") or 0.0)
-        failures = int(r.get("failures") or 0)
-        requests = int(r.get("requests") or 0)
-        reason = str(r.get("top_reason") or "")
-        cells.append(f"{key:<{key_w}}  {fail_pct:>5.1f}%  {failures:>4}/{requests:<5}  {reason}")
-    grid = "```\n" + "\n".join(cells) + "\n```"
-    return f"**🩺  Website Health (worst by fail rate)**\n{grid}"
+def build_status_view(rows: list[dict] | None) -> discord.ui.LayoutView:
+    view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
+    view.add_item(
+        discord.ui.Container(
+            discord.ui.TextDisplay("## Website status"),
+            discord.ui.TextDisplay(_website_health_block(rows, limit=8)),
+            _website_status_link(),
+        )
+    )
+    return view
+
+
+def _website_health_block(rows: list[dict] | None, *, limit: int = 4) -> str:
+    if not rows or not any(row.get("state") for row in rows):
+        return "Website status is temporarily unavailable."
+
+    counts = Counter(row.get("state") for row in rows)
+    failed = counts["check_failed"]
+    check_label = "check" if failed == 1 else "checks"
+    unverified = len(rows) - counts["scrape_ok"] - counts["reachable"] - failed - counts["disabled"]
+    lines = [
+        f"**{failed} failed {check_label}** · {unverified} unverified · {counts['disabled']} disabled",
+        f"{counts['scrape_ok']} recent scrape successes · {counts['reachable']} homepage reachable",
+    ]
+    problems = [row for row in rows if row.get("state") == "check_failed"]
+    if problems:
+        lines.append("")
+    for row in problems[:limit]:
+        name = discord.utils.escape_markdown(
+            safe_truncate(str(row.get("display_name") or row.get("website_key") or "Website"), 64)
+        )
+        code = row.get("http_status")
+        detail = f"HTTP {code}" if isinstance(code, int) else "crawler check failed"
+        lines.append(f"• **{name}** · {detail}")
+    if len(problems) > limit:
+        lines.append(f"{len(problems) - limit} more in the full report.")
+    lines.append(
+        "-# A reachable homepage confirms access. A recent scrape confirms a crawler operation worked."
+    )
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

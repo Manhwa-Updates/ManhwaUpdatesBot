@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from manhwa_bot.ui.components.help import build_stats_view
+from manhwa_bot.ui.components.help import build_stats_view, build_status_view
 
 
 def _collect_text(view) -> str:
@@ -18,7 +18,28 @@ def _collect_text(view) -> str:
     return "\n".join(out)
 
 
-def test_stats_view_renders_columnar_grid_and_timestamps() -> None:
+def test_status_prioritizes_failed_checks_and_labels_homepage_evidence() -> None:
+    view = build_status_view(
+        [
+            {"display_name": "Manga Reader", "state": "check_failed", "http_status": 522},
+            {"display_name": "Manga Plus", "state": "reachable"},
+            {"display_name": "Old Site", "state": "disabled"},
+        ]
+    )
+    text = _collect_text(view)
+    assert "1 failed check" in text
+    assert "1 homepage reachable" in text
+    assert "1 disabled" in text
+    assert "Manga Reader" in text
+    assert "HTTP 522" in text
+    assert "Old Site" not in text
+
+
+def test_status_feed_failure_is_visible() -> None:
+    assert "unavailable" in _collect_text(build_status_view(None)).lower()
+
+
+def test_stats_view_renders_readable_metrics_and_timestamps() -> None:
     view = build_stats_view(
         bookmarks_count=1234,
         tracks_count=567,
@@ -33,18 +54,17 @@ def test_stats_view_renders_columnar_grid_and_timestamps() -> None:
     )
     text = _collect_text(view)
 
-    # Columns are rendered in a monospace code block so they line up.
-    assert "```" in text
+    assert "```" not in text
 
     # All seven count metrics are present.
     for label in (
-        "Bookmarks",
-        "Tracked",
-        "Subscriptions",
-        "Manhwas",
-        "Websites",
-        "Servers",
-        "Users",
+        "bookmarks",
+        "tracked",
+        "subscriptions",
+        "series",
+        "websites",
+        "servers",
+        "users",
     ):
         assert label in text, f"missing metric label: {label}"
 
@@ -72,27 +92,22 @@ def test_stats_view_renders_website_health_when_provided() -> None:
         website_health=[
             {
                 "website_key": "comix",
-                "requests": 100,
-                "failures": 40,
-                "fail_pct": 40.0,
-                "top_reason": "cloudflare_block",
+                "state": "check_failed",
+                "http_status": 403,
             },
             {
                 "website_key": "asura",
-                "requests": 200,
-                "failures": 2,
-                "fail_pct": 1.0,
-                "top_reason": "timeout",
+                "state": "scrape_ok",
             },
         ],
     )
     text = _collect_text(view)
     assert "comix" in text
-    assert "40" in text
-    assert "cloudflare_block" in text
+    assert "HTTP 403" in text
+    assert "1 recent scrape successes" in text
 
 
-def test_stats_view_omits_website_health_when_absent() -> None:
+def test_stats_view_reports_website_health_when_unavailable() -> None:
     view = build_stats_view(
         bookmarks_count=1,
         tracks_count=1,
@@ -106,10 +121,10 @@ def test_stats_view_omits_website_health_when_absent() -> None:
         bot=None,
     )
     text = _collect_text(view)
-    assert "Website Health" not in text
+    assert "Website status is temporarily unavailable." in text
 
 
-def test_stats_grid_rows_are_width_aligned() -> None:
+def test_stats_shows_crawler_health_before_metrics() -> None:
     view = build_stats_view(
         bookmarks_count=1,
         tracks_count=22,
@@ -123,9 +138,4 @@ def test_stats_grid_rows_are_width_aligned() -> None:
         bot=None,
     )
     text = _collect_text(view)
-    block = text.split("```")[1]
-    grid_lines = [line for line in block.splitlines() if line.strip()]
-    # The grid packs the seven metrics into rows of three (3 + 3 + 1).
-    assert len(grid_lines) == 3
-    # First two rows hold three aligned cells each => identical rendered width.
-    assert len(grid_lines[0]) == len(grid_lines[1])
+    assert text.index("Website status") < text.index("Library")

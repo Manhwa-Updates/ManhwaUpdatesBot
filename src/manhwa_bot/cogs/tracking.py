@@ -19,6 +19,7 @@ from ..crawler.website_detect import detect_website_key, series_url_from_maybe_c
 from ..db.bookmarks import BookmarkStore
 from ..db.guild_settings import GuildSettingsStore
 from ..db.tracked import GuildTrackedSeries, TrackedStore
+from ..notification_cover_relay import edit_with_cover
 from ..ui.components.error import SOURCE_CRAWLER, build_error_view
 from ..ui.components.nsfw import should_spoiler
 from ..ui.components.paginator import LayoutPaginator
@@ -179,7 +180,12 @@ class TrackingCog(commands.Cog, name="Tracking"):
         async def try_terminal_edit(view: discord.ui.LayoutView) -> bool:
             async with progress_edit_lock:
                 try:
-                    await interaction.edit_original_response(view=view)
+                    await edit_with_cover(
+                        interaction.edit_original_response,
+                        view=view,
+                        website_key=website_key,
+                        relay=self.bot.cover_relay,  # type: ignore[attr-defined]
+                    )
                 except Exception:
                     _log.exception("track_new terminal response edit failed")
                     return False

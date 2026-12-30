@@ -407,14 +407,16 @@ class BookmarkBrowserView(BaseLayoutView):
         key = self._bookmark_key(bm)
         if key in self._meta:
             return self._meta[key]
-        title = bm.url_name
+        title = bm.series_title or bm.url_name
         series_url = ""
         cover_url: str | None = None
         status: str | None = None
         is_nsfw: bool | None = None
         series_data = await self._series_data_for(bm)
         if series_data:
-            title = str(series_data.get("title") or title)
+            fetched_title = str(series_data.get("title") or "").strip()
+            if fetched_title and fetched_title != bm.url_name:
+                title = fetched_title
             series_url = str(series_data.get("url") or series_data.get("series_url") or "")
             cover_url = series_data.get("cover_url")
             status = series_data.get("status")
@@ -457,6 +459,8 @@ class BookmarkBrowserView(BaseLayoutView):
                 website = raw.get("website")
                 if isinstance(website, dict):
                     self._site_meta_cache[bm.website_key] = dict(website)
+                if not bm.series_title and raw.get("title"):
+                    await self._store.fill_missing_title(bm.website_key, bm.url_name, raw["title"])
         except Exception:
             _log.debug("series_data cache lookup failed for %s:%s", bm.website_key, bm.url_name)
         self._series_data_cache[key] = data

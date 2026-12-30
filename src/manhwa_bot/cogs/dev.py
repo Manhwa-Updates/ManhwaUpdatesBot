@@ -6,15 +6,20 @@ Mirrors v1's ``developer`` group (aliases ``d``, ``dev``). Invoked via
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import io
 import json
 import logging
+import mimetypes
 import os
+import re
 import shutil
 import sys
 import time
 import traceback as tb
+from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -46,6 +51,8 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 _DISCORD_LIMIT = 1900  # safe headroom under the 2000-char message limit
+_G_UPDATE_MAX_FILES = 10
+_G_UPDATE_MAX_MEDIA_BYTES = 24 * 1024 * 1024  # Leave room for the request envelope.
 _TABLES_FOR_JSON_EXPORT = (
     "tracked_series",
     "tracked_in_guild",
@@ -79,7 +86,7 @@ _DEV_COMMAND_DESCRIPTIONS = {
     "disabled_scanlators": "List crawler websites currently marked as disabled.",
     "refetch": "Fetch fresh series data and overwrite the crawler DB snapshot.",
     "renotify": "Rewind a crawler series so its latest chapter can notify again.",
-    "g_update": "Send a system alert message to configured guild channels.",
+    "g_update": "Preview and send a system alert with optional attachments.",
     "test_update": "Dispatch a fake update through the update cog.",
     "crawler": "Crawler maintenance commands.",
     "crawler health": "Show crawler schema health.",
@@ -689,8 +696,19 @@ class DevCog(commands.Cog, name="Dev"):
     # -- g_update -------------------------------------------------------
 
     @developer.command(name="g_update")
-    async def g_update(self, ctx: commands.Context, *, message: str) -> None:
+    async def g_update(self, ctx: commands.Context, *, message: str = "") -> None:
         from ..db.guild_settings import GuildSettingsStore
+
+        message = message.strip()
+        attachments = ctx.message.attachments
+        if not message and not attachments:
+            await ctx.send("Add announcement text or attach media to the command message.")
+            return
+        if len(attachments) > _G_UPDATE_MAX_FILES or (
+            sum(item.size for item in attachments) > _G_UPDATE_MAX_MEDIA_BYTES
+        ):
+            await ctx.send("Attach up to 10 files with a combined size of 24 MiB or less.")
+            return
 
         store = GuildSettingsStore(self.bot.db)
         targets = await store.list_with_system_alerts()
@@ -732,9 +750,6 @@ class DevCog(commands.Cog, name="Dev"):
                 continue
             me = guild.me
             perms = channel.permissions_for(me) if me is not None else None
-            # The alert view is TextDisplay-only, so Send Messages is the only
-            # hard requirement; when perms can't be resolved, try anyway and
-            # let the send surface the real error.
             if perms is not None and not perms.send_messages:
                 skipped.append(
                     (
@@ -743,6 +758,13 @@ class DevCog(commands.Cog, name="Dev"):
                     )
                 )
                 continue
+            if attachments:
+                if perms is not None and not perms.attach_files:
+                    skipped.append((s.guild_id, f"missing Attach Files in #{channel.name}"))
+                    continue
+                if any(item.size > guild.filesize_limit for item in attachments):
+                    skipped.append((s.guild_id, "an attachment exceeds the server upload limit"))
+                    continue
             viable.append((s.guild_id, int(channel_id), channel))
 
         for guild_id, reason in skipped:
@@ -756,7 +778,28 @@ class DevCog(commands.Cog, name="Dev"):
 
         # Show the alert preview + confirm prompt as two messages (V2 messages
         # can't combine content with a view in one send).
-        preview_msg = await ctx.send(view=build_g_update_view(message=message, bot=self.bot))
+        media: list[tuple[discord.Attachment, bytes]] = []
+        try:
+            async with asyncio.timeout(30):
+                for attachment in attachments:
+                    media.append((attachment, await attachment.read()))
+        except discord.HTTPException, aiohttp.ClientError, TimeoutError:
+            _log.warning("g_update: attachment download failed", exc_info=True)
+            await ctx.send("Could not download the attachments. Reattach the files and try again.")
+            return
+        if sum(len(data) for _, data in media) > _G_UPDATE_MAX_MEDIA_BYTES:
+            await ctx.send("The downloaded attachments exceed the 24 MiB combined limit.")
+            return
+        try:
+            preview_msg = await self._send_g_update_alert(
+                ctx.send, message, media, discord.AllowedMentions.none()
+            )
+        except discord.HTTPException as exc:
+            _log.warning("g_update: preview failed with HTTP %s (code %s)", exc.status, exc.code)
+            await ctx.send(
+                f"Could not create the alert preview (HTTP {exc.status}, code {exc.code})."
+            )
+            return
         target_names = ", ".join(
             (self.bot.get_guild(guild_id).name if self.bot.get_guild(guild_id) else str(guild_id))
             for guild_id, _, _ in viable[:15]
@@ -795,9 +838,8 @@ class DevCog(commands.Cog, name="Dev"):
         failures: list[tuple[int, str]] = []
         for guild_id, channel_id, channel in viable:
             try:
-                await channel.send(
-                    view=build_g_update_view(message=message, bot=self.bot),
-                    allowed_mentions=discord.AllowedMentions(roles=True),
+                await self._send_g_update_alert(
+                    channel.send, message, media, discord.AllowedMentions(roles=True)
                 )
                 ok += 1
             except discord.HTTPException as exc:
@@ -823,6 +865,46 @@ class DevCog(commands.Cog, name="Dev"):
         await confirm_msg.edit(
             view=build_diagnostic_view(title="System alert result", body=summary, bot=self.bot)
         )
+
+    async def _send_g_update_alert(
+        self,
+        send: Callable[..., Awaitable[discord.Message]],
+        message: str,
+        media: list[tuple[discord.Attachment, bytes]],
+        allowed_mentions: discord.AllowedMentions,
+    ) -> discord.Message:
+        with ExitStack() as resources:
+            uploads: list[discord.File] = []
+            gallery_items: list[discord.MediaGalleryItem] = []
+            file_items: list[discord.ui.File] = []
+            for index, (attachment, data) in enumerate(media, start=1):
+                original = attachment.filename.removeprefix("SPOILER_")
+                filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", original).strip(".") or "attachment"
+                spoiler = attachment.is_spoiler()
+                file = discord.File(
+                    resources.enter_context(io.BytesIO(data)),
+                    filename=f"{index}-{filename}",
+                    spoiler=spoiler,
+                    description=attachment.description,
+                )
+                resources.callback(file.close)
+                uploads.append(file)
+                content_type = attachment.content_type or mimetypes.guess_type(original)[0] or ""
+                if content_type.startswith(("image/", "video/")):
+                    gallery_items.append(
+                        discord.MediaGalleryItem(
+                            file.uri, description=attachment.description, spoiler=spoiler
+                        )
+                    )
+                else:
+                    file_items.append(discord.ui.File(file.uri, spoiler=spoiler))
+
+            view = build_g_update_view(
+                message=message, gallery_items=gallery_items, file_items=file_items, bot=self.bot
+            )
+            if uploads:
+                return await send(view=view, files=uploads, allowed_mentions=allowed_mentions)
+            return await send(view=view, allowed_mentions=allowed_mentions)
 
     def _g_update_outcome_line(self, guild_id: int, reason: str) -> str:
         guild = self.bot.get_guild(int(guild_id))

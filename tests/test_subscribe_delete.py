@@ -143,3 +143,59 @@ def test_subscription_choices_use_titles(tmp_path, query):
             await pool.close()
 
     asyncio.run(run())
+
+
+def test_dm_delete_removes_only_selected_server_subscription_and_role(tmp_path):
+    async def run():
+        pool = await DbPool.open(str(tmp_path / "test.db"))
+        await apply_pending(pool)
+        try:
+            role = SimpleNamespace(id=789, mention="<@&789>")
+            member = Mock(spec=discord.Member)
+            member.id = 200
+            member.roles = [role]
+            member.remove_roles = AsyncMock()
+            guild = SimpleNamespace(
+                id=100,
+                name="Alpha Server",
+                get_role=Mock(return_value=role),
+                get_member=Mock(return_value=None),
+                fetch_member=AsyncMock(return_value=member),
+            )
+            bot = SimpleNamespace(
+                db=pool,
+                get_guild=Mock(side_effect=lambda guild_id: guild if guild_id == 100 else None),
+            )
+            cog = SubscriptionsCog(bot)
+            await cog._tracked.upsert_series(
+                "asura",
+                "absolute-necromancer-123",
+                "https://example.test/series",
+                "Absolute Necromancer",
+            )
+            await cog._tracked.add_to_guild(100, "asura", "absolute-necromancer-123")
+            await cog._tracked.update_ping_role(100, "asura", "absolute-necromancer-123", 789)
+            await cog._subs.subscribe(200, 100, "asura", "absolute-necromancer-123")
+            await cog._subs.subscribe(200, 101, "asura", "absolute-necromancer-123")
+            interaction = SimpleNamespace(
+                client=bot,
+                guild=None,
+                guild_id=None,
+                user=SimpleNamespace(id=200),
+                response=SimpleNamespace(defer=AsyncMock()),
+                followup=SimpleNamespace(send=AsyncMock()),
+            )
+            choices = await autocomplete.user_subscribed_manga(interaction, "Absolute")
+            chosen = next(choice.value for choice in choices if "Alpha Server" in choice.name)
+
+            await cog.subscribe_delete.callback(cog, interaction, chosen)
+
+            assert not await cog._subs.is_subscribed(200, 100, "asura", "absolute-necromancer-123")
+            assert await cog._subs.is_subscribed(200, 101, "asura", "absolute-necromancer-123")
+            member.remove_roles.assert_awaited_once_with(
+                role, reason="ManhwaUpdatesBot: /subscribe delete"
+            )
+        finally:
+            await pool.close()
+
+    asyncio.run(run())

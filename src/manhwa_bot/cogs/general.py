@@ -26,6 +26,7 @@ from ..ui.components.help import (
     build_no_lost_manga_view,
     build_patreon_view,
     build_stats_view,
+    build_status_view,
     build_translation_view,
 )
 from ..ui.components.paginator import LayoutPaginator
@@ -296,36 +297,21 @@ class GeneralCog(commands.Cog, name="General"):
         )
         await interaction.followup.send(view=view, ephemeral=True)
 
-    async def _fetch_website_health(self, bot: Any) -> list[dict] | None:
-        """Pull per-website request stats (7d) from the crawler for /stats.
+    @app_commands.command(name="status", description="Check which websites the crawler can use.")
+    async def status(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        rows = await self._fetch_website_health(self.bot)
+        await interaction.followup.send(view=build_status_view(rows), ephemeral=True)
 
-        Best-effort: on any transport error the section is simply omitted.
-        """
+    async def _fetch_website_health(self, bot: Any) -> list[dict] | None:
         try:
-            data = await bot.crawler.request("website_stats", window="7d", recent_limit=0)
+            data = await bot.crawler.request("uptime")
         except CrawlerError, RequestTimeout, Disconnected:
             return None
         rows = data.get("rows") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             return None
-        health: list[dict] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            by_reason = row.get("failures_by_reason")
-            top_reason = ""
-            if isinstance(by_reason, dict) and by_reason:
-                top_reason = max(by_reason.items(), key=lambda kv: kv[1])[0]
-            health.append(
-                {
-                    "website_key": row.get("website_key"),
-                    "requests": int(row.get("requests") or 0),
-                    "failures": int(row.get("failures") or 0),
-                    "fail_pct": round(float(row.get("fail_rate") or 0.0) * 100, 1),
-                    "top_reason": top_reason,
-                }
-            )
-        return health
+        return [row for row in rows if isinstance(row, dict)]
 
     # -- /get_lost_manga -------------------------------------------------
 
