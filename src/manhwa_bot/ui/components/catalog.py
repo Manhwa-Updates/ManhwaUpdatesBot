@@ -148,6 +148,7 @@ def build_catalog_view(
                 website_key=str(result["website_key"]),
                 url_name=str(result["url_name"]),
                 series_url=result.get("url"),
+                title=result.get("title"),
                 show_info_button=True,
                 show_bookmark_button=True,
             )

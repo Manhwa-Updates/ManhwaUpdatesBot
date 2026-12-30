@@ -9,6 +9,9 @@ import discord
 
 from manhwa_bot.cogs.catalog import CatalogCog
 from manhwa_bot.crawler.errors import CrawlerError
+from manhwa_bot.db.bookmarks import BookmarkStore
+from manhwa_bot.db.migrate import apply_pending
+from manhwa_bot.db.pool import DbPool
 
 SERIES = {
     "catalog_id": 7,
@@ -197,3 +200,22 @@ def test_adult_covers_are_spoilered() -> None:
     )
     gallery = next(i for i in view.walk_children() if isinstance(i, discord.ui.MediaGallery))
     assert gallery.items[0].spoiler is True
+
+
+def test_bookmark_from_the_result_keeps_the_series_title(tmp_path) -> None:
+    async def run() -> None:
+        pool = await DbPool.open(str(tmp_path / "test.db"))
+        await apply_pending(pool)
+        try:
+            view = _view(
+                await _search(_Crawler(catalog_search={"results": [SERIES]}, catalog_find=FOUND))
+            )
+            interaction = _interaction()
+            interaction.client = SimpleNamespace(db=pool)
+            await _button(view, "Bookmark").callback(interaction)
+            [(_, title)] = await BookmarkStore(pool).list_user_bookmarks_with_titles(123)
+            assert title == ASURA["title"]
+        finally:
+            await pool.close()
+
+    asyncio.run(run())
