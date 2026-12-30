@@ -31,6 +31,7 @@ from manhwa_bot.db.pool import DbPool
 from manhwa_bot.db.subscriptions import SubscriptionStore
 from manhwa_bot.db.tracked import TrackedStore
 from manhwa_bot.notification_cover_relay import CoverAttachmentAsset, NotificationCoverRelay
+from manhwa_bot.ui.components.notifications import build_chapter_update_view
 
 
 def _build_config(*, respect_paid_chapter: bool = True) -> AppConfig:
@@ -692,8 +693,8 @@ def test_dm_disabled_user_is_skipped() -> None:
     asyncio.run(_run())
 
 
-def test_non_premium_subscriber_gets_a_dm() -> None:
-    """Release DMs are free for every subscriber."""
+def test_non_premium_subscriber_gets_a_dm_that_says_why() -> None:
+    """Release and status DMs are free for every subscriber, and on by default."""
 
     async def _run() -> None:
         bot, cog, tmp = await _setup()
@@ -713,8 +714,15 @@ def test_non_premium_subscriber_gets_a_dm() -> None:
 
             await cog.dispatch(_payload())
 
-            assert channel.send.await_count == 1
-            assert user.send.await_count == 1
+            # Saving another DM setting leaves notifications on.
+            await DmSettingsStore(bot.db).patch(42, {"nsfw_spoiler_mode": "never"})
+            await cog.dispatch({**_status_payload(), "id": 2})
+
+            assert channel.send.await_count == user.send.await_count == 2
+            for call in user.send.await_args_list:
+                assert "because you are subscribed to this series" in _all_text(call.kwargs["view"])
+            for call in channel.send.await_args_list:
+                assert "because you are subscribed" not in _all_text(call.kwargs["view"])
         finally:
             await bot.db.close()
             tmp.cleanup()
@@ -1314,6 +1322,17 @@ def test_inbox_mark_read_confirms_skips_then_refreshes_progress() -> None:
             tmp.cleanup()
 
     asyncio.run(run())
+
+
+def test_a_full_grouped_dm_stays_within_discords_component_limit() -> None:
+    chapters = [
+        {**_payload()["payload"], "cover_url": "https://example.com/c.jpg", "source": "main"}
+        for _ in range(5)
+    ]
+    for index, chapter in enumerate(chapters):
+        chapter["action_token"] = f"token{index}"
+    view = build_chapter_update_view(chapters[0], additional_chapters=chapters[1:], is_dm=True)
+    assert len(list(view.walk_children())) <= 40
 
 
 def test_long_grouped_release_only_pings_in_first_message() -> None:

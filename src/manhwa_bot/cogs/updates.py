@@ -331,6 +331,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
         spoiler: bool,
         cover_asset: CoverAttachmentAsset | None,
         ping: str = "",
+        is_dm: bool = False,
     ) -> bool:
         if group:
             # Discord requires unique action custom IDs within a message.
@@ -361,6 +362,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
                         ping=ping,
                         spoiler=spoiler,
                         cover_media_url=cover_media_url,
+                        is_dm=is_dm,
                     )
 
                 if size == 1 or view_factory(None).content_length() <= 4000:
@@ -556,6 +558,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
                         bot=self.bot,
                         spoiler=spoiler,
                         cover_media_url=cover_media_url,
+                        is_dm=True,
                     ),
                     send_kwargs={},
                     cover_asset=cover_asset,
@@ -748,6 +751,7 @@ class UpdatesCog(commands.Cog, name="Updates"):
                     group=dm_settings is not None and dm_settings.group_chapter_notifications,
                     spoiler=spoiler,
                     cover_asset=cover_asset,
+                    is_dm=True,
                 )
             except (discord.Forbidden, discord.NotFound) as exc:
                 _log.debug("DM to user %s skipped (%s)", user_id, exc.__class__.__name__)
