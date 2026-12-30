@@ -36,6 +36,11 @@ _SOURCE_FOOTERS = {
     "manual": "via manual check",
 }
 
+_DM_NOTE = (
+    "-# You are receiving this notification because you are subscribed to this series. "
+    "To stop receiving DM notifications, update it in `/settings` in your DMs."
+)
+
 # Discord's hard cap on a component custom_id; longer ids 400 the whole message.
 _CUSTOM_ID_MAX = 100
 
@@ -62,6 +67,7 @@ def build_chapter_update_view(
     ping: str | None = None,
     spoiler: bool = False,
     cover_media_url: str | None = None,
+    is_dm: bool = False,
 ) -> discord.ui.LayoutView:
     """Build a fresh push-notification LayoutView for a chapter release.
 
@@ -125,6 +131,8 @@ def build_chapter_update_view(
     footer = _notification_footer(payload)
     if footer is not None:
         container.add_item(discord.ui.TextDisplay(f"-# {footer}"))
+    if is_dm:
+        container.add_item(discord.ui.TextDisplay(_DM_NOTE))
 
     del bot
     view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
@@ -142,6 +150,7 @@ def build_status_change_view(
     ping: str | None = None,
     spoiler: bool = False,
     cover_media_url: str | None = None,
+    is_dm: bool = False,
 ) -> discord.ui.LayoutView:
     series_title = payload.get("series_title") or payload.get("url_name") or "Series"
     series_url = payload.get("series_url") or None
@@ -165,6 +174,8 @@ def build_status_change_view(
     footer = _notification_footer(payload)
     if footer is not None:
         container.add_item(discord.ui.TextDisplay(f"-# {footer}"))
+    if is_dm:
+        container.add_item(discord.ui.TextDisplay(_DM_NOTE))
 
     del bot
     view = BaseLayoutView(invoker_id=None, lock=False, timeout=None)
