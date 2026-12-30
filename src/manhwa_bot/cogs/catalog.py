@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import autocomplete
+from ..catalog_search import CatalogSearch
 from ..checks import has_premium
 from ..crawler.errors import CrawlerError, Disconnected, RequestTimeout
 from ..crawler.website_detect import detect_website_key, series_url_from_maybe_chapter_url
@@ -202,10 +203,37 @@ class CatalogCog(commands.Cog, name="Catalog"):
         query: str,
         scanlator_website: str | None = None,
     ) -> None:
+        if scanlator_website:
+            await self._search_websites(interaction, query, scanlator_website)
+            return
+
+        async def search_websites(answered: discord.Interaction) -> None:
+            await self._search_websites(answered, query, None, answered=True)
+
+        catalog = CatalogSearch(
+            self.bot,
+            query,
+            search_websites=search_websites,
+            load_websites=lambda: _get_websites_lookup(self.bot),
+        )
+        await catalog.run(interaction, request_id=uuid.uuid4().hex)
+
+    async def _search_websites(
+        self,
+        interaction: discord.Interaction,
+        query: str,
+        scanlator_website: str | None,
+        *,
+        answered: bool = False,
+    ) -> None:
+        """Search the websites themselves. ``answered`` replaces an existing response."""
         request_id = uuid.uuid4().hex
         progress = ProgressLayoutState(command_name="/search", request_id=request_id, bot=self.bot)
         progress.add("Sent request to crawler.")
-        await interaction.response.send_message(view=progress.to_view(), ephemeral=True)
+        if answered:
+            await interaction.edit_original_response(view=progress.to_view())
+        else:
+            await interaction.response.send_message(view=progress.to_view(), ephemeral=True)
         terminal_started = False
         progress_edit_lock = asyncio.Lock()
 

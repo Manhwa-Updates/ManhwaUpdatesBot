@@ -34,7 +34,7 @@ Manhwa Updates Bot is a hosted Discord bot that tracks manhwa, manga, and manhua
 | `/track list` | View all series tracked by the server. |
 | `/subscribe new` | Subscribe to personal DM chapter notifications. |
 | `/bookmark new` | Save a series and track your reading progress. |
-| `/search` | Search for a series by title. |
+| `/search` | Find a series and where to read it on a supported website. |
 | `/info` | Show series metadata and links. |
 | `/chapters` | List available chapters. |
 | `/supported_websites` | Browse supported manhwa/manga websites. |
