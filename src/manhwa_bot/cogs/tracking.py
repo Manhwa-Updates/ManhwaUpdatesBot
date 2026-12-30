@@ -12,13 +12,12 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import autocomplete
-from ..checks import has_premium
 from ..crawler.chapter import Chapter
 from ..crawler.errors import CrawlerError, Disconnected, RequestTimeout
 from ..crawler.website_detect import detect_website_key, series_url_from_maybe_chapter_url
 from ..db.bookmarks import BookmarkStore
 from ..db.guild_settings import GuildSettingsStore
-from ..db.tracked import GuildTrackedSeries, TrackedStore
+from ..db.tracked import GuildTrackedSeries, TrackedSeries, TrackedStore
 from ..notification_cover_relay import edit_with_cover
 from ..ui.components.error import SOURCE_CRAWLER, build_error_view
 from ..ui.components.nsfw import should_spoiler
@@ -56,21 +55,29 @@ class TrackingCog(commands.Cog, name="Tracking"):
 
     track = app_commands.Group(
         name="track",
-        description="(Mods) Start tracking a manga for the server to get notifications.",
-        guild_only=True,
+        description="Track a manga to get release notifications in this server or your DMs.",
+        guild_only=False,
+        # Discord applies this in servers only, so anyone can track in their own DMs.
         default_permissions=discord.Permissions(manage_roles=True),
     )
 
-    async def _guild_tracked_pairs(self, guild_id: int) -> list[tuple[str, str]]:
-        rows = await self._tracked.list_for_guild(guild_id, limit=2000)
-        return [(row.website_key, row.url_name) for row in rows]
+    async def _tracked_here(
+        self, interaction: discord.Interaction
+    ) -> list[GuildTrackedSeries] | list[TrackedSeries]:
+        """What this server tracks or, in DMs, what the reader tracks."""
+        if interaction.guild_id is None:
+            return await self._tracked.list_for_dm(interaction.user.id)
+        return await self._tracked.list_for_guild(interaction.guild_id)
+
+    async def _tracked_pairs(self, interaction: discord.Interaction) -> list[tuple[str, str]]:
+        return [(row.website_key, row.url_name) for row in await self._tracked_here(interaction)]
 
     async def _resolve_tracked_remove_input(
-        self, *, guild_id: int, manga_id: str
-    ) -> GuildTrackedSeries | None:
-        """Resolve an autocomplete value or series URL to this guild's tracked row."""
+        self, interaction: discord.Interaction, manga_id: str
+    ) -> GuildTrackedSeries | TrackedSeries | None:
+        """Resolve an autocomplete value or series URL to a row tracked here."""
         parsed = await autocomplete.resolve_series_value_async(
-            manga_id, lambda: self._guild_tracked_pairs(guild_id)
+            manga_id, lambda: self._tracked_pairs(interaction)
         )
         if parsed is None:
             raw_url = str(manga_id or "").strip()
@@ -91,20 +98,28 @@ class TrackingCog(commands.Cog, name="Tracking"):
             if not url_name:
                 return None
             parsed = (website_key, url_name)
-        return await self._tracked.find_in_guild(guild_id, *parsed)
+        if interaction.guild_id is not None:
+            return await self._tracked.find_in_guild(interaction.guild_id, *parsed)
+        return next(
+            (
+                row
+                for row in await self._tracked_here(interaction)
+                if (row.website_key, row.url_name) == parsed
+            ),
+            None,
+        )
 
     # -- /track new ---------------------------------------------------------
 
     @track.command(
         name="new",
-        description="Start tracking a manga for the server to get notifications.",
+        description="Get notified of a manga's new releases in this server or your DMs.",
     )
     @app_commands.describe(
         manga_url="The URL of the manga you want to track.",
         ping_role="The role to ping when a notification is sent.",
     )
     @app_commands.autocomplete(manga_url=autocomplete.track_new_url_or_search)
-    @has_premium(dm_only=True)
     async def track_new(
         self,
         interaction: discord.Interaction,
@@ -289,9 +304,12 @@ class TrackingCog(commands.Cog, name="Tracking"):
                             "250-role limit. Tracking was saved without a role."
                         )
 
-            await self._tracked.add_to_guild(
-                guild_id, website_key, url_name, ping_role.id if ping_role else None
-            )
+            if guild_id is None:
+                await self._tracked.add_to_dm(interaction.user.id, website_key, url_name)
+            else:
+                await self._tracked.add_to_guild(
+                    guild_id, website_key, url_name, ping_role.id if ping_role else None
+                )
 
             view = build_tracking_success_view(
                 title=title,
@@ -397,7 +415,6 @@ class TrackingCog(commands.Cog, name="Tracking"):
     )
     @app_commands.autocomplete(manga_id=autocomplete.tracked_manga_in_guild)
     @app_commands.rename(manga_id="manga")
-    @has_premium(dm_only=True)
     async def track_update(
         self,
         interaction: discord.Interaction,
@@ -406,8 +423,18 @@ class TrackingCog(commands.Cog, name="Tracking"):
     ) -> None:
         await interaction.response.defer(ephemeral=True)
 
+        if interaction.guild_id is None:
+            await interaction.followup.send(
+                view=build_error_view(
+                    "There are no roles to ping in DMs. Use this command in a server.",
+                    bot=self.bot,
+                ),
+                ephemeral=True,
+            )
+            return
+
         parsed = await autocomplete.resolve_series_value_async(
-            manga_id, lambda: self._guild_tracked_pairs(interaction.guild_id or 0)
+            manga_id, lambda: self._tracked_pairs(interaction)
         )
         if parsed is None:
             await interaction.followup.send(
@@ -453,14 +480,13 @@ class TrackingCog(commands.Cog, name="Tracking"):
 
     # -- /track remove ------------------------------------------------------
 
-    @track.command(name="remove", description="Stop tracking a manga on this server.")
+    @track.command(name="remove", description="Stop tracking a manga in this server or your DMs.")
     @app_commands.describe(
         manga_id="The name of the manga.",
         delete_role="Whether to delete the role associated with the manhwa.",
     )
     @app_commands.autocomplete(manga_id=autocomplete.tracked_manga_in_guild)
     @app_commands.rename(manga_id="manga")
-    @has_premium(dm_only=True)
     async def track_remove(
         self,
         interaction: discord.Interaction,
@@ -471,14 +497,18 @@ class TrackingCog(commands.Cog, name="Tracking"):
 
         guild_id = interaction.guild_id  # type: ignore[union-attr]
         series = await self._resolve_tracked_remove_input(
-            guild_id=guild_id,
-            manga_id=manga_id,
+            interaction,
+            manga_id,
         )
         if series is None:
             await interaction.followup.send(
                 view=build_error_view(
-                    "That series is not tracked in this server. Use the autocomplete or paste its full "
-                    "series URL.",
+                    (
+                        "You're not tracking that series in DMs."
+                        if guild_id is None
+                        else "That series is not tracked in this server."
+                    )
+                    + " Use the autocomplete or paste its full series URL.",
                     bot=self.bot,
                 ),
                 ephemeral=True,
@@ -487,11 +517,16 @@ class TrackingCog(commands.Cog, name="Tracking"):
 
         website_key, url_name = series.website_key, series.url_name
         title = series.title
-        captured_role_id = series.ping_role_id
+        captured_role_id = getattr(series, "ping_role_id", None)
 
-        was_last, _remaining = await self._tracked.remove_from_guild(
-            guild_id, website_key, url_name
-        )
+        if guild_id is None:
+            was_last, _remaining = await self._tracked.remove_from_dm(
+                interaction.user.id, website_key, url_name
+            )
+        else:
+            was_last, _remaining = await self._tracked.remove_from_guild(
+                guild_id, website_key, url_name
+            )
 
         crawler_untracked = False
         if was_last:
@@ -549,14 +584,12 @@ class TrackingCog(commands.Cog, name="Tracking"):
 
     @track.command(
         name="list",
-        description="List all the manga that are being tracked in this server.",
+        description="List all the manga being tracked in this server or your DMs.",
     )
-    @has_premium(dm_only=True)
     async def track_list(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
 
-        guild_id = interaction.guild_id  # type: ignore[union-attr]
-        rows = await self._tracked.list_for_guild(guild_id)
+        rows = await self._tracked_here(interaction)
 
         guild = interaction.guild
 

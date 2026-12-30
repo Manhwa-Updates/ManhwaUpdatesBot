@@ -719,14 +719,6 @@ class DmSettingsLayoutView(BaseLayoutView):
                 "Open /settings in a DM to edit your DM settings.", ephemeral=True
             )
             return
-        ok, _ = await self._bot.premium.is_premium(
-            user_id=self._user_id, guild_id=None, interaction=interaction, dm_only=True
-        )
-        if not ok:
-            await interaction.followup.send(
-                "DM settings require premium. Use /patreon for details.", ephemeral=True
-            )
-            return
         async with self._save_lock:
             if changes:
                 await self._store.patch(self._user_id, changes)

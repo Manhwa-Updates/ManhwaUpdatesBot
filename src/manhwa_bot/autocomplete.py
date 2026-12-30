@@ -152,13 +152,11 @@ async def tracked_manga_in_guild(
     interaction: discord.Interaction,
     current: str,
 ) -> list[app_commands.Choice[str]]:
-    """Manga tracked in the invoker's guild, filtered by *current* substring.
+    """Manga tracked in the invoker's guild (or DMs), filtered by *current* substring.
 
     Choice value: ``"{website_key}:{url_name}"``.
     Choice name:  ``"({website_key}) {title}"``.
     """
-    if interaction.guild is None:
-        return []
     try:
         bot: Any = interaction.client
         from .db.tracked import TrackedStore
@@ -167,7 +165,11 @@ async def tracked_manga_in_guild(
         # Filter the complete guild list before Discord's 25-choice cap.  A
         # pre-filter LIMIT silently hid titles whose alphabetical position was
         # beyond that page, including entries users needed to remove.
-        rows = await store.list_for_guild(interaction.guild.id)
+        rows = (
+            await store.list_for_guild(interaction.guild.id)
+            if interaction.guild is not None
+            else await store.list_for_dm(interaction.user.id)
+        )
         choices: list[app_commands.Choice[str]] = []
         for row in rows:
             label = _manga_choice_name(row.website_key, row.title)

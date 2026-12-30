@@ -75,13 +75,6 @@ class SeriesActionRow(discord.ui.ActionRow):
             self.add_item(bm_btn)
 
     async def _on_subscribe(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                "Subscriptions are server-specific. Run this in a server.",
-                ephemeral=True,
-            )
-            return
-
         bot: discord.Client = interaction.client
         sub_store = SubscriptionStore(bot.db)  # type: ignore[attr-defined]
         tracked_store = TrackedStore(bot.db)  # type: ignore[attr-defined]
@@ -89,7 +82,8 @@ class SeriesActionRow(discord.ui.ActionRow):
         tracked = await tracked_store.find(self._website_key, self._url_name)
         if tracked is None:
             await interaction.response.send_message(
-                "This series isn't tracked in any server yet — ask an admin to `/track new` first.",
+                "This series isn't tracked yet. Use `/track new` in our DMs, "
+                "or ask a server admin to track it.",
                 ephemeral=True,
             )
             return
@@ -97,7 +91,7 @@ class SeriesActionRow(discord.ui.ActionRow):
         try:
             await sub_store.subscribe(
                 interaction.user.id,
-                interaction.guild.id,
+                interaction.guild.id if interaction.guild is not None else 0,
                 self._website_key,
                 self._url_name,
             )
@@ -118,8 +112,7 @@ class SeriesActionRow(discord.ui.ActionRow):
             else f"**{tracked.title}**"
         )
         await interaction.response.send_message(
-            f"{emojis.CHECK} Subscribed to {link}! "
-            "You'll receive notifications when new chapters drop.",
+            f"{emojis.CHECK} Subscribed to {link}! You'll get a DM when new chapters drop.",
             ephemeral=True,
         )
 

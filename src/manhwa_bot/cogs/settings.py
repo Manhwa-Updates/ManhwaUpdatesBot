@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
 
 import discord
 from discord import app_commands
@@ -63,23 +62,7 @@ class SettingsCog(commands.Cog, name="Settings"):
         await interaction.response.send_message(view=view, ephemeral=True)
 
     async def _handle_dm(self, interaction: discord.Interaction) -> None:
-        bot: Any = self.bot
-        ok, reason = await bot.premium.is_premium(
-            user_id=interaction.user.id,
-            guild_id=None,
-            interaction=interaction,
-            dm_only=True,
-        )
-        if not ok:
-            await interaction.response.send_message(
-                "DM settings require premium. Use `/patreon` for details."
-                if reason is None
-                else f"DM settings require premium ({reason}). Use `/patreon` for details.",
-                ephemeral=True,
-            )
-            return
-
-        view = DmSettingsLayoutView(bot, interaction.user.id, save_lock=self._save_lock)
+        view = DmSettingsLayoutView(self.bot, interaction.user.id, save_lock=self._save_lock)
         await view.initialize()
         await interaction.response.send_message(view=view, ephemeral=True)
 

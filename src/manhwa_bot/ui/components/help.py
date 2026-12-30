@@ -118,19 +118,21 @@ def build_help_view(
     container.add_item(small_separator())
     container.add_item(
         discord.ui.TextDisplay(
-            "**📌  Tracking** *(Requires Manage Roles)*\n"
-            "• `/track new` — Begin tracking a manga. Optional `ping_role`.\n"
-            "• `/track update` — Update the ping role for a tracked manga.\n"
+            "**📌  Tracking** *(Servers: requires Manage Roles. DMs: open to everyone)*\n"
+            "• `/track new` — Get a manga's new releases in this server or your DMs. "
+            "Optional `ping_role` in servers.\n"
+            "• `/track update` — Update the ping role for a tracked manga. *(Servers only)*\n"
             "• `/track remove` — Stop tracking; optionally delete the role.\n"
-            "• `/track list` — View all tracked manga on the server."
+            "• `/track list` — View all manga tracked in the server or your DMs."
         )
     )
     container.add_item(small_separator())
     container.add_item(
         discord.ui.TextDisplay(
             "**🔔  Subscribing**\n"
-            "• `/subscribe new` — Subscribe to a tracked manga.\n"
-            "• `/subscribe delete` — Unsubscribe from a manga.\n"
+            "Subscribe to a manga tracked in a server and the bot will DM you its new releases.\n"
+            "• `/subscribe new` — Start getting a DM for each new release of a manga.\n"
+            "• `/subscribe delete` — Unsubscribe and stop getting those DMs.\n"
             "• `/subscribe list` — View your subscriptions.\n"
             "• `/inbox` — View and clear new chapter releases."
         )

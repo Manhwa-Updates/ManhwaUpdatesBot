@@ -24,11 +24,11 @@ def _param(command: app_commands.Command, name: str) -> app_commands.Parameter:
 
 def test_track_metadata_matches_v1() -> None:
     assert TrackingCog.track.description == (
-        "(Mods) Start tracking a manga for the server to get notifications."
+        "Track a manga to get release notifications in this server or your DMs."
     )
 
     new = _subcommand(TrackingCog.track, "new")
-    assert new.description == "Start tracking a manga for the server to get notifications."
+    assert new.description == ("Get notified of a manga's new releases in this server or your DMs.")
     assert _param(new, "manga_url").description == "The URL of the manga you want to track."
     assert _param(new, "ping_role").description == ("The role to ping when a notification is sent.")
 
@@ -39,7 +39,7 @@ def test_track_metadata_matches_v1() -> None:
     assert _param(update, "role").description == "The new role to ping."
 
     remove = _subcommand(TrackingCog.track, "remove")
-    assert remove.description == "Stop tracking a manga on this server."
+    assert remove.description == "Stop tracking a manga in this server or your DMs."
     assert _param(remove, "manga_id").display_name == "manga"
     assert _param(remove, "manga_id").description == "The name of the manga."
     assert _param(remove, "delete_role").description == (
@@ -47,27 +47,29 @@ def test_track_metadata_matches_v1() -> None:
     )
 
     assert _subcommand(TrackingCog.track, "list").description == (
-        "List all the manga that are being tracked in this server."
+        "List all the manga being tracked in this server or your DMs."
     )
 
 
 def test_subscribe_metadata_matches_v1() -> None:
-    assert SubscriptionsCog.subscribe.description == "Subscribe to a manga to get notifications."
+    assert SubscriptionsCog.subscribe.description == (
+        "Get a DM when a manga you're subscribed to has a new release."
+    )
 
     new = _subcommand(SubscriptionsCog.subscribe, "new")
-    assert new.description == "Subscribe to a tracked manga to get new release notifications."
+    assert new.description == "Subscribe to a tracked manga to get a DM for each new release."
     assert _param(new, "manga_id").display_name == "manga"
     assert _param(new, "manga_id").description == (
         "The name of the tracked manga you want to subscribe to."
     )
 
     delete = _subcommand(SubscriptionsCog.subscribe, "delete")
-    assert delete.description == "Unsubscribe from a currently subscribed manga."
+    assert delete.description == ("Unsubscribe from a manga to stop getting DMs for its releases.")
     assert _param(delete, "manga_id").display_name == "manga"
     assert _param(delete, "manga_id").description == "The name of the manga."
 
     list_cmd = _subcommand(SubscriptionsCog.subscribe, "list")
-    assert list_cmd.description == "List all the manga you're subscribed to."
+    assert list_cmd.description == ("List the manga you're subscribed to and get release DMs for.")
     assert _param(list_cmd, "_global").display_name == "global"
     assert _param(list_cmd, "_global").description == (
         "Whether to show your subscriptions in all servers."

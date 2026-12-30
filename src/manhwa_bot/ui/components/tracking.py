@@ -368,7 +368,8 @@ def build_subscribe_success_view(
         chan = notif_channel.mention if notif_channel is not None else "the configured channel"
         body = (
             f"Successfully subscribed to **[{title}]({series_url}){ping_part}**!\n\n"
-            f"📢  New updates will be sent to {chan}."
+            "📨  You'll get a DM for each new release. Please make sure your DMs are open.\n"
+            f"📢  Updates are also posted in {chan}."
         )
 
     container = discord.ui.Container(accent_colour=discord.Colour.green())
