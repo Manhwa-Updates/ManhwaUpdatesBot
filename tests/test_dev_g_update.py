@@ -26,8 +26,9 @@ async def _open() -> tuple[DbPool, tempfile.TemporaryDirectory]:
 
 
 @pytest.mark.parametrize("with_media", [False, True])
+@pytest.mark.parametrize("inherited", [False, True])
 def test_g_update_fetches_uncached_configured_channel_before_broadcast(
-    monkeypatch, with_media
+    monkeypatch, with_media, inherited
 ) -> None:
     """Removing a valid channel from cache must not silently drop its broadcast."""
 
@@ -36,7 +37,13 @@ def test_g_update_fetches_uncached_configured_channel_before_broadcast(
         try:
             guild_id = 123
             channel_id = 456
-            await GuildSettingsStore(pool).set_system_alerts_channel(guild_id, channel_id)
+            store = GuildSettingsStore(pool)
+            if inherited:
+                # A server that never chose an alerts channel gets alerts with its updates.
+                await store.set_notifications_channel(guild_id, channel_id)
+            else:
+                await store.set_notifications_channel(guild_id, 789)
+                await store.set_system_alerts_channel(guild_id, channel_id)
 
             guild = SimpleNamespace(id=guild_id, name="Test Guild", me=object())
             channel = MagicMock(spec=discord.TextChannel)

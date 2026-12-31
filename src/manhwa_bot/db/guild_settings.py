@@ -111,6 +111,11 @@ class GuildSettings:
     nsfw_spoiler_mode: str = "always"
     group_chapter_notifications: bool = False
 
+    @property
+    def alerts_channel_id(self) -> int | None:
+        """Where bot alerts go: the chosen channel, or else the chapter updates channel."""
+        return self.system_alerts_channel_id or self.notifications_channel_id
+
 
 def _row_to_settings(row: Any) -> GuildSettings:
     return GuildSettings(
@@ -330,8 +335,9 @@ class GuildSettingsStore:
         return [dict(r) for r in rows]
 
     async def list_with_system_alerts(self) -> list[GuildSettings]:
-        """Return guild settings rows that have a system-alerts channel configured."""
+        """Return guild settings rows with a channel for alerts, chosen or inherited from updates."""
         rows = await self._pool.fetchall(
-            "SELECT * FROM guild_settings WHERE system_alerts_channel_id IS NOT NULL"
+            "SELECT * FROM guild_settings"
+            " WHERE COALESCE(system_alerts_channel_id, notifications_channel_id) IS NOT NULL"
         )
         return [_row_to_settings(r) for r in rows]
