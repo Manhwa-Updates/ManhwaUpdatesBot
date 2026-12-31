@@ -503,7 +503,8 @@ def test_server_modal_checks_manager_role_again_at_submit() -> None:
     asyncio.run(run())
 
 
-def test_server_destinations_resolve_new_choices_and_clear_existing_roles() -> None:
+@pytest.mark.parametrize("alerts_off", [False, True])
+def test_server_destinations_resolve_new_choices_and_clear_existing_roles(alerts_off) -> None:
     async def run() -> None:
         pool = await DbPool.open(":memory:")
         try:
@@ -522,7 +523,7 @@ def test_server_destinations_resolve_new_choices_and_clear_existing_roles() -> N
             modal = await _open(view, "Channels & Roles", guild=guild)
 
             controls = [label["component"] for label in modal.to_components()]
-            assert [control["type"] for control in controls] == [8, 8, 6, 6, 23]
+            assert [control["type"] for control in controls] == [8, 8, 6, 6, 22]
             assert controls[0]["default_values"] == [{"id": 100, "type": "channel"}]
             assert all(control["required"] is False for control in controls[:4])
             assert all("disabled" not in control for control in controls[:4])
@@ -535,7 +536,7 @@ def test_server_destinations_resolve_new_choices_and_clear_existing_roles() -> N
                     "System alerts channel": [],
                     "Default ping role": [],
                     "Bot manager role": ["81"],
-                    "Auto-create ping roles": True,
+                    "Options": ["auto_create_role"] + ["alerts_off"] * alerts_off,
                 },
                 {
                     "channels": {
@@ -548,7 +549,9 @@ def test_server_destinations_resolve_new_choices_and_clear_existing_roles() -> N
             record = await store.get(1)
             assert record is not None
             assert record.notifications_channel_id == 101
-            assert record.system_alerts_channel_id is None
+            assert record.system_alerts_channel_id == (0 if alerts_off else None)
+            assert record.alerts_channel_id == (None if alerts_off else 101)
+            assert len(await store.list_with_system_alerts()) == (0 if alerts_off else 1)
             assert record.default_ping_role_id is None
             assert record.bot_manager_role_id == 81
             assert record.auto_create_role is True
