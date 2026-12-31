@@ -383,6 +383,40 @@ def test_dispatch_uses_tracked_cover_when_notification_payload_lacks_cover() -> 
     asyncio.run(_run())
 
 
+def test_new_release_replaces_the_saved_cover() -> None:
+    async def _run() -> None:
+        bot, cog, tmp = await _setup()
+        try:
+            old, new = "https://example.com/old.jpg", "https://example.com/new.jpg"
+            await _seed_tracked(bot.db, guild_ids=[], cover_url=old)
+            tracked = TrackedStore(bot.db)
+
+            async def after_release(saved: bool | None, **fields: object) -> tuple:
+                await bot.db.execute(
+                    "UPDATE tracked_series SET cover_url = ?, is_nsfw = ?", (old, saved)
+                )
+                record = _payload()
+                record["payload"].update(fields)
+                await cog.dispatch(record)
+                series = await tracked.find("comick", "demo")
+                return series.cover_url, series.is_nsfw
+
+            assert await after_release(None, cover_url=new, is_nsfw=True) == (new, None)
+            assert await after_release(False, cover_url=new, is_nsfw=True) == (new, True)
+            assert await after_release(True, cover_url=new, is_nsfw=False) == (new, False)
+            # Without a new rating, "safe" does not carry over to another image.
+            assert await after_release(False, cover_url=new) == (new, None)
+            assert await after_release(True, cover_url=new) == (new, True)
+            # The same image keeps its rating, and a release without a cover changes nothing.
+            assert await after_release(False, cover_url=old) == (old, False)
+            assert await after_release(False) == (old, False)
+        finally:
+            await bot.db.close()
+            tmp.cleanup()
+
+    asyncio.run(_run())
+
+
 def test_comix_cover_is_prepared_once_and_uploaded_fresh_per_recipient() -> None:
     async def _run() -> None:
         bot, cog, tmp = await _setup()

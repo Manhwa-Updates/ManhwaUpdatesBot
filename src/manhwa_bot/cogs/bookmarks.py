@@ -429,7 +429,7 @@ class BookmarksCog(commands.Cog, name="Bookmarks"):
         title = info_data.get("title") or url_name
         site_meta = await self._site_metadata(website_key)
         tracked = await self._tracked.find(website_key, url_name)
-        cover_url = (tracked.cover_url if tracked else None) or info_data.get("cover_url")
+        cover_url = info_data.get("cover_url") or (tracked.cover_url if tracked else None)
         status = info_data.get("status") or (tracked.status if tracked else None) or "Unknown"
         is_completed = (status or "").strip().lower() in _COMPLETED_STATUSES
 

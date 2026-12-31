@@ -193,6 +193,14 @@ class UpdatesCog(commands.Cog, name="Updates"):
                 started,
             )
             return
+        # Sites move their covers, so keep the link that came with the newest release.
+        if new_cover := str(payload.get("cover_url") or "").strip():
+            try:
+                await self._tracked.update_cover(
+                    website_key, url_name, new_cover, is_nsfw=payload.get("is_nsfw")
+                )
+            except Exception:
+                _log.exception("failed to persist cover for %s:%s", website_key, url_name)
         guild_rows = await self._tracked.list_guilds_tracking(website_key, url_name)
         user_ids = await self._subs.list_subscribers_for_series(website_key, url_name)
         series_row = (

@@ -154,6 +154,31 @@ class TrackedStore:
             (text, url, at, website_key, url_name),
         )
 
+    async def update_cover(
+        self, website_key: str, url_name: str, cover_url: str, *, is_nsfw: bool | None
+    ) -> None:
+        """Replace an outdated cover link.
+
+        "Safe" was only said about the old image, so without a new rating it is dropped.
+        Unrated series stay unrated: the Tracker asks the crawler about those.
+        """
+        await self._pool.execute(
+            """
+            UPDATE tracked_series
+            SET cover_url = ?,
+                is_nsfw   = CASE WHEN is_nsfw IS NULL THEN NULL
+                                 ELSE COALESCE(?, NULLIF(is_nsfw, 0)) END
+            WHERE website_key = ? AND url_name = ? AND cover_url IS NOT ?
+            """,
+            (
+                cover_url,
+                None if is_nsfw is None else int(is_nsfw),
+                website_key,
+                url_name,
+                cover_url,
+            ),
+        )
+
     async def add_to_guild(
         self,
         guild_id: int,
