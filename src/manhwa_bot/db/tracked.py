@@ -380,6 +380,18 @@ class TrackedStore:
         )
         return row["cnt"] if row else 0
 
+    async def count_tracked_in_servers(self) -> int:
+        """Count the series tracked in servers the bot is still in."""
+        row = await self._pool.fetchone(
+            """
+            SELECT COUNT(*) AS cnt FROM (
+              SELECT DISTINCT website_key, url_name FROM tracked_in_guild
+              WHERE guild_id NOT IN (SELECT guild_id FROM departed_guilds)
+            )
+            """
+        )
+        return row["cnt"] if row else 0
+
     async def list_distinct_series_refs(self) -> list[dict[str, int | str]]:
         rows = await self._pool.fetchall(
             """
