@@ -4,7 +4,7 @@ Your privacy is important to us. It is Manhwa Updates Bot's policy to respect yo
 applicable law and regulation regarding any personal information we may collect about you, including across our
 Manhwa Updates Bot, and other services we own and operate.
 
-This policy is effective as of 19 January 2024 and was last updated on 5 December 2026.
+This policy is effective as of 19 January 2024 and was last updated on 31 December 2026.
 
 The current Privacy Policy is published in the [Manhwa Updates Bot repository](https://github.com/Manhwa-Updates/ManhwaUpdatesBot/blob/main/.discord/privacy.md).
 
@@ -65,6 +65,9 @@ information within the bounds of our services.
 We keep your personal information only for as long as we need to. This time period may depend on what we are using your
 information for, in accordance with this privacy policy. If your personal information is no longer required, we will
 delete it or make it anonymous by removing all details that identify you.
+
+When the bot leaves a server, we keep that server's settings, tracked series and member subscriptions for 6 months, so
+that nothing is lost if the bot is added again. If the bot is still not in the server after 6 months, we delete them.
 
 However, if necessary, we may retain your personal information for our compliance with a legal, accounting, or reporting
 obligation or for archiving purposes in the public interest, scientific, or historical research purposes or statistical

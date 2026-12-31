@@ -15,6 +15,7 @@ from discord.ext import commands
 
 from ..checks import PREMIUM_REQUIRED
 from ..crawler.errors import CrawlerError, Disconnected, RequestTimeout
+from ..db.tracked import TrackedStore
 from ..i18n import google_translate
 from ..i18n.google_translate import TranslateError
 from ..ui.components.error import build_error_view
@@ -143,9 +144,7 @@ class GeneralCog(commands.Cog, name="General"):
         pool = bot.db
 
         bookmark_row = await pool.fetchone("SELECT COUNT(*) AS cnt FROM bookmarks")
-        tracked_row = await pool.fetchone(
-            "SELECT COUNT(DISTINCT website_key || '-' || url_name) AS cnt FROM tracked_in_guild"
-        )
+        tracked_total = await TrackedStore(pool).count_tracked_in_servers()
         manhwa_row = await pool.fetchone("SELECT COUNT(*) AS cnt FROM tracked_series")
         subs_row = await pool.fetchone("SELECT COUNT(*) AS cnt FROM subscriptions")
         user_row = await pool.fetchone(
@@ -159,7 +158,6 @@ class GeneralCog(commands.Cog, name="General"):
         )
 
         bookmarks_total = bookmark_row["cnt"] if bookmark_row else 0
-        tracked_total = tracked_row["cnt"] if tracked_row else 0
         manhwa_total = manhwa_row["cnt"] if manhwa_row else 0
         subs_total = subs_row["cnt"] if subs_row else 0
         users_total = user_row["cnt"] if user_row else 0

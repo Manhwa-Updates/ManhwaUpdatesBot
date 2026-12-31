@@ -343,11 +343,12 @@ class GuildSettingsStore:
     async def list_with_system_alerts(self) -> list[GuildSettings]:
         """Return guild settings rows with a channel for alerts, chosen or inherited from updates.
 
-        A stored ``ALERTS_OFF`` leaves the server out.
+        A stored ``ALERTS_OFF`` leaves the server out, and so does the bot having left it.
         """
         rows = await self._pool.fetchall(
             "SELECT * FROM guild_settings"
-            " WHERE COALESCE(system_alerts_channel_id, notifications_channel_id) <> ?",
+            " WHERE COALESCE(system_alerts_channel_id, notifications_channel_id) <> ?"
+            " AND guild_id NOT IN (SELECT guild_id FROM departed_guilds)",
             (ALERTS_OFF,),
         )
         return [_row_to_settings(r) for r in rows]

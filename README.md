@@ -222,6 +222,10 @@ Set `[db].path` to a mounted location such as `data/manhwa_bot.db` when running 
 
 See [`LICENSE`](LICENSE).
 
+### When the bot leaves a server
+
+The server's data is kept for 6 months, and adding the bot back restores everything. If the bot is still gone after that, its settings, source channels, tracked series, member subscriptions and saved role IDs are deleted. Bookmarks, DM tracking and premium grants are kept. Departed servers are left out of `/stats` and `g_update`. The check runs at startup and once a day, and also finds departures missed while the bot was offline; those count from the day they are found. [Cleanup](src/manhwa_bot/cogs/departures.py)
+
 ### Member departure cleanup
 
 When the bot receives a server departure event, it removes that member's subscriptions for that server. Personal bookmarks, DM subscriptions and other servers are preserved. Rejoining requires subscribing again. See [behavior and verification](docs/member-departure-cleanup.md).
