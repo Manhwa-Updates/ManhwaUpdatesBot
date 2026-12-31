@@ -86,9 +86,17 @@ class ChannelsRolesForm(_SettingsForm):
         self._channels = {}
         self._roles = {}
 
-        for attr, label in (
-            ("notifications_channel_id", "Chapter updates channel"),
-            ("system_alerts_channel_id", "System alerts channel"),
+        for attr, label, hint in (
+            (
+                "notifications_channel_id",
+                "Chapter updates channel",
+                "Leave blank to clear this channel.",
+            ),
+            (
+                "system_alerts_channel_id",
+                "System alerts channel",
+                "Leave blank to use the chapter updates channel.",
+            ),
         ):
             existing_id = getattr(initial, attr)
             current = guild.get_channel(existing_id) if existing_id else None
@@ -103,11 +111,7 @@ class ChannelsRolesForm(_SettingsForm):
                 ),
             )
             self._channels[attr] = select
-            self.add_item(
-                discord.ui.Label(
-                    text=label, description="Leave blank to clear this channel.", component=select
-                )
-            )
+            self.add_item(discord.ui.Label(text=label, description=hint, component=select))
 
         for attr, label in (
             ("default_ping_role_id", "Default ping role"),

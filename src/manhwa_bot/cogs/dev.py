@@ -715,7 +715,7 @@ class DevCog(commands.Cog, name="Dev"):
         viable: list[tuple[int, int, discord.abc.Messageable]] = []
         skipped: list[tuple[int, str]] = []
         for s in targets:
-            channel_id = s.system_alerts_channel_id
+            channel_id = s.alerts_channel_id
             if channel_id is None:
                 continue
             guild = self.bot.get_guild(int(s.guild_id))

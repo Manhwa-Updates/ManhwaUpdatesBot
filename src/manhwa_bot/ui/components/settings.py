@@ -124,6 +124,12 @@ _MANAGE_SETTINGS = (
 _MANAGE_OVERRIDES = "You need the **Manage Server** permission to edit scanlator overrides."
 
 
+def _alerts_channel(settings: GuildSettings) -> str:
+    if settings.system_alerts_channel_id or not settings.notifications_channel_id:
+        return _channel(settings.system_alerts_channel_id)
+    return f"{_channel(settings.notifications_channel_id)} (same as chapter updates)"
+
+
 def can_edit_settings(member: discord.Member | None, settings: GuildSettings | None) -> bool:
     return can_manage_guild(member) or has_manager_role(member, settings)
 
@@ -256,7 +262,7 @@ class SettingsLayoutView(BaseLayoutView):
             discord.ui.TextDisplay(
                 "### 🛠️ Channels & Roles\n"
                 f"**Chapter updates channel** • {_channel(settings.notifications_channel_id)}\n"
-                f"**System alerts channel** • {_channel(settings.system_alerts_channel_id)}\n"
+                f"**System alerts channel** • {_alerts_channel(settings)}\n"
                 f"**Default ping role** • {_role(settings.default_ping_role_id)}\n"
                 f"**Bot manager role** • {_role(settings.bot_manager_role_id)}\n"
                 f"**Auto-create ping roles** • {_enabled(settings.auto_create_role)}"
