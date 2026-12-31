@@ -72,6 +72,51 @@ def test_migration_016_folds_legacy_all_folder_into_reading() -> None:
     asyncio.run(_run())
 
 
+def test_migration_023_takes_covers_from_the_newest_release() -> None:
+    async def _run() -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = await DbPool.open(str(Path(tmp) / "test.db"))
+            try:
+                await apply_pending(pool)
+                for name, cover, rating in (
+                    ("unrated", "old", None),
+                    ("safe", "old", 0),
+                    ("mature", "old", 1),
+                    ("same", "new", 0),
+                    ("no-release", "old", 0),
+                ):
+                    await pool.execute(
+                        "INSERT INTO tracked_series"
+                        " (website_key, url_name, series_url, title, cover_url, is_nsfw)"
+                        " VALUES ('site', ?, '', '', ?, ?)",
+                        (name, cover, rating),
+                    )
+                    # The newest release that has a cover counts.
+                    for release_cover in ("older", "new", None) if name != "no-release" else ():
+                        await pool.execute(
+                            "INSERT INTO inbox_releases (created_at, website_key, url_name,"
+                            " series_title, series_url, chapter_name, chapter_url, is_premium,"
+                            " premium_freed, cover_url) VALUES ('', 'site', ?, '', '', '', '', 0, 0, ?)",
+                            (name, release_cover),
+                        )
+                await pool.execute("DELETE FROM schema_migrations WHERE filename LIKE '023%'")
+                await apply_pending(pool)
+                rows = await pool.fetchall(
+                    "SELECT url_name, cover_url, is_nsfw FROM tracked_series"
+                )
+                assert {r["url_name"]: (r["cover_url"], r["is_nsfw"]) for r in rows} == {
+                    "unrated": ("new", None),
+                    "safe": ("new", None),
+                    "mature": ("new", 1),
+                    "same": ("new", 0),
+                    "no-release": ("old", 0),
+                }
+            finally:
+                await pool.close()
+
+    asyncio.run(_run())
+
+
 def test_expected_tables_exist() -> None:
     async def _run() -> None:
         with tempfile.TemporaryDirectory() as tmp:

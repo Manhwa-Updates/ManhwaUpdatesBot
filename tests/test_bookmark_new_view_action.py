@@ -44,7 +44,11 @@ def test_view_bookmark_action_opens_the_persisted_folder(monkeypatch) -> None:
         upsert_bookmark=AsyncMock(),
         get_bookmark=AsyncMock(return_value=persisted),
     )
-    cog._tracked = SimpleNamespace(find=AsyncMock(return_value=None))
+    cog._tracked = SimpleNamespace(
+        find=AsyncMock(
+            return_value=SimpleNamespace(cover_url="https://site.test/old.jpg", status=None)
+        )
+    )
     cog._subs = SimpleNamespace()
     cog._guild_settings = SimpleNamespace()
     cog._resolve_series = AsyncMock(  # type: ignore[method-assign]
@@ -101,3 +105,4 @@ def test_view_bookmark_action_opens_the_persisted_folder(monkeypatch) -> None:
     asyncio.run(run())
 
     assert browser_kwargs["current_folder"] == "Finished"
+    assert detail_builder.call_args.kwargs["cover_url"] == "https://site.test/cover.jpg"
