@@ -9,7 +9,7 @@ from typing import Any
 import discord
 
 from ...db.dm_settings import DmSettings
-from ...db.guild_settings import GuildSettings
+from ...db.guild_settings import ALERTS_OFF, GuildSettings
 from .notification_buttons import UPDATE_BUTTON_KEYS, UPDATE_BUTTON_LABELS
 
 _SaveSettings = Callable[[discord.Interaction, dict[str, Any]], Awaitable[None]]
@@ -129,25 +129,40 @@ class ChannelsRolesForm(_SettingsForm):
                 )
             )
 
-        self._auto_create = discord.ui.Checkbox(default=initial.auto_create_role)
-        self.add_item(
-            discord.ui.Label(
-                text="Auto-create ping roles",
-                description="Create a role when /track new is used without a ping role.",
-                component=self._auto_create,
-            )
+        # A form holds five fields at most, so these two switches share one.
+        self._switches = discord.ui.CheckboxGroup(
+            required=False,
+            min_values=0,
+            max_values=2,
+            options=[
+                discord.CheckboxGroupOption(
+                    value="auto_create_role",
+                    label="Auto-create ping roles",
+                    description="Create a role when /track new is used without a ping role.",
+                    default=initial.auto_create_role,
+                ),
+                discord.CheckboxGroupOption(
+                    value="alerts_off",
+                    label="Turn off system alerts",
+                    description="Stop announcements about the bot. Chapter updates still arrive.",
+                    default=initial.system_alerts_channel_id == ALERTS_OFF,
+                ),
+            ],
         )
+        self.add_item(discord.ui.Label(text="Options", component=self._switches))
 
     def _submitted_values(self, interaction: discord.Interaction) -> dict[str, Any]:
         guild = interaction.guild
         if guild is None or guild.id != self._guild_id:
             raise ValueError("Open this form from /settings in the server you want to edit.")
-        values: dict[str, Any] = {"auto_create_role": self._auto_create.value}
+        values: dict[str, Any] = {"auto_create_role": "auto_create_role" in self._switches.values}
         for attr, select in self._channels.items():
             channel = select.values[0] if select.values else None
             if channel is not None and getattr(channel, "type", None) != discord.ChannelType.text:
                 raise ValueError("Pick a text channel from this server.")
             values[attr] = channel.id if channel else None
+        if "alerts_off" in self._switches.values:
+            values["system_alerts_channel_id"] = ALERTS_OFF
         for attr, select in self._roles.items():
             role = select.values[0] if select.values else None
             if role is not None:

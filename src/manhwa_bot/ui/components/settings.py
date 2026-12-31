@@ -15,7 +15,7 @@ import discord
 
 from ...checks import can_manage_guild, has_manager_role, resolve_member
 from ...db.dm_settings import DmSettings, DmSettingsStore
-from ...db.guild_settings import GuildSettings, GuildSettingsStore
+from ...db.guild_settings import ALERTS_OFF, GuildSettings, GuildSettingsStore
 from .. import emojis
 from .base import (
     LIST_MAX,
@@ -125,6 +125,8 @@ _MANAGE_OVERRIDES = "You need the **Manage Server** permission to edit scanlator
 
 
 def _alerts_channel(settings: GuildSettings) -> str:
+    if settings.system_alerts_channel_id == ALERTS_OFF:
+        return "Off"
     if settings.system_alerts_channel_id or not settings.notifications_channel_id:
         return _channel(settings.system_alerts_channel_id)
     return f"{_channel(settings.notifications_channel_id)} (same as chapter updates)"

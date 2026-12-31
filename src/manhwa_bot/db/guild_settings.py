@@ -97,6 +97,10 @@ async def _patch_settings_row(
         await cursor.close()
 
 
+# Stored as the alerts channel when a server turns alerts off. Tracker writes it too.
+ALERTS_OFF = 0
+
+
 @dataclass(frozen=True)
 class GuildSettings:
     guild_id: int
@@ -114,6 +118,8 @@ class GuildSettings:
     @property
     def alerts_channel_id(self) -> int | None:
         """Where bot alerts go: the chosen channel, or else the chapter updates channel."""
+        if self.system_alerts_channel_id == ALERTS_OFF:
+            return None
         return self.system_alerts_channel_id or self.notifications_channel_id
 
 
@@ -335,9 +341,13 @@ class GuildSettingsStore:
         return [dict(r) for r in rows]
 
     async def list_with_system_alerts(self) -> list[GuildSettings]:
-        """Return guild settings rows with a channel for alerts, chosen or inherited from updates."""
+        """Return guild settings rows with a channel for alerts, chosen or inherited from updates.
+
+        A stored ``ALERTS_OFF`` leaves the server out.
+        """
         rows = await self._pool.fetchall(
             "SELECT * FROM guild_settings"
-            " WHERE COALESCE(system_alerts_channel_id, notifications_channel_id) IS NOT NULL"
+            " WHERE COALESCE(system_alerts_channel_id, notifications_channel_id) <> ?",
+            (ALERTS_OFF,),
         )
         return [_row_to_settings(r) for r in rows]
