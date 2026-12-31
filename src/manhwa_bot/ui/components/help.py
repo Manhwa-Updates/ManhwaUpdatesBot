@@ -227,7 +227,7 @@ def build_stats_view(
 
 def _website_status_link() -> discord.ui.ActionRow:
     return discord.ui.ActionRow(
-        discord.ui.Button(label="Full website status", url="https://status.mooshi.xyz/bot")
+        discord.ui.Button(label="Full website status", url="https://status.mooshi.xyz")
     )
 
 
