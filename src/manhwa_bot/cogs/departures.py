@@ -91,3 +91,7 @@ class DeparturesCog(commands.Cog, name="Departures"):
             await self._tracked.delete_series(website_key, url_name)
         await self._departed.delete_data(guild_id)
         _log.info("deleted the data of departed server %s", guild_id)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(DeparturesCog(bot))  # type: ignore[arg-type]
