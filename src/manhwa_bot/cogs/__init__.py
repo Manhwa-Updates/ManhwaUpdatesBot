@@ -9,6 +9,7 @@ COGS: list[str] = [
     "manhwa_bot.cogs.updates",
     "manhwa_bot.cogs.operational_alerts",
     "manhwa_bot.cogs.departures",
+    "manhwa_bot.cogs.topgg",
     "manhwa_bot.cogs.general",
     "manhwa_bot.cogs.dev",
 ]
