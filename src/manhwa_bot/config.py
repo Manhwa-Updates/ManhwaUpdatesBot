@@ -103,6 +103,7 @@ class AppConfig:
     notifications: NotificationsConfig
     supported_websites_cache: SupportedWebsitesCacheConfig
     discord_bot_token: str
+    topgg_token: str = ""
 
 
 def load_dotenv(path: str | Path = ".env") -> None:
@@ -360,4 +361,5 @@ def load_config(
         notifications=notifications,
         supported_websites_cache=websites_cache,
         discord_bot_token=discord_bot_token,
+        topgg_token=os.environ.get("TOPGG_TOKEN", "").strip(),
     )
